@@ -156,8 +156,8 @@ jobs:
           fi
           grep -q 'CN=PhotonCamera ARM32 Release' apksigner.txt
           "$SIGNER_DIR/aapt2" dump badging "$apk" > badging.txt
-          grep -q "^package: name='com.hinnka.mycamera'," badging.txt
-          grep -q "versionName='${VERSION}'" badging.txt
+          grep -Eq "^package: name='com\.hinnka\.mycamera'[[:space:]]" badging.txt
+          grep -Fq "versionName='${VERSION}'" badging.txt
 
           mkdir -p dist
           cp "$apk" "dist/PhotonCamera-${VERSION}-arm32.apk"

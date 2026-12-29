@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.net.toUri
 import com.hinnka.mycamera.camera.AspectRatio
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.gallery.GalleryPhotoDirectories
 import com.hinnka.mycamera.gallery.MediaData
@@ -18,6 +19,7 @@ import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.MonochromeConfig
 import com.hinnka.mycamera.raw.MonochromeOpticalFilter
+import com.hinnka.mycamera.raw.MonochromeToneStyle
 import com.hinnka.mycamera.raw.HncsProfileManager
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
@@ -229,6 +231,7 @@ object GalleryMediaStore {
             rawAutoExposure = metadata.rawAutoExposure == true &&
                 metadata.rawToneMappingParameters.adaptiveExposureMode == RawAdaptiveExposureMode.OFF,
             rawAutoExposureMode = metadata.rawToneMappingParameters.adaptiveExposureMode.persistedValue,
+            rawMeteringMode = metadata.rawMeteringMode?.name,
             rawHighlightsAdjustment = metadata.rawHighlightsAdjustment,
             rawShadowsAdjustment = metadata.rawShadowsAdjustment,
             rawBlackPointCorrection = metadata.rawBlackPointCorrection,
@@ -418,6 +421,9 @@ object GalleryMediaStore {
         val monochromeFilter = MonochromeOpticalFilter.fromId(
             decodedCustomProperties[MonochromeConfig.CUSTOM_PROPERTY_FILTER],
         )
+        val monochromeToneStyle = MonochromeToneStyle.fromId(
+            decodedCustomProperties[MonochromeConfig.CUSTOM_PROPERTY_CURVE],
+        )
         val rawExposureMode = if (isMonochromeMode) {
             RawAdaptiveExposureMode.OFF
         } else {
@@ -448,6 +454,9 @@ object GalleryMediaStore {
             rawChromaDenoiseValue = rawChromaDenoiseValue,
             rawExposureCompensation = rawExposureCompensation,
             rawAutoExposure = resolvedRawAutoExposure,
+            rawMeteringMode = rawMeteringMode?.let {
+                runCatching { MeteringMode.valueOf(it) }.getOrNull()
+            },
             rawHighlightsAdjustment = rawHighlightsAdjustment,
             rawShadowsAdjustment = rawShadowsAdjustment,
             rawBlackPointCorrection = rawBlackPointCorrection,
@@ -489,6 +498,7 @@ object GalleryMediaStore {
                     (rawExposureMode == RawAdaptiveExposureMode.HDR_NET || rawPhotonHdr || legacyPhotonToneMap),
                 monochromeMode = isMonochromeMode,
                 monochromeFilter = monochromeFilter,
+                monochromeToneStyle = monochromeToneStyle,
             ).normalized(),
             frameId = frameId,
             width = width,

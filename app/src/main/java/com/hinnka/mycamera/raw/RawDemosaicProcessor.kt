@@ -20,6 +20,7 @@ import android.os.Build
 import android.util.Size
 import androidx.core.graphics.createBitmap
 import com.hinnka.mycamera.camera.AspectRatio
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.data.RawTuningImagingCodec
@@ -1458,6 +1459,7 @@ class RawDemosaicProcessor {
         val rawBlackPointCorrection: Float,
         val rawWhitePointCorrection: Float,
         val rawToneMappingParameters: RawToneMappingParameters,
+        val monochromeCamToSrgb: FloatArray? = null,
     )
 
     private data class RawTileBitmapResult(
@@ -1600,6 +1602,7 @@ class RawDemosaicProcessor {
         exposureBias: Float = 0f,
         rawExposureCompensation: Float = 0f,
         rawAutoExposure: Boolean = false,
+        rawMeteringMode: MeteringMode? = null,
         rawHighlightsAdjustment: Float = 0f,
         rawShadowsAdjustment: Float = 0f,
         rawBlackPointCorrection: Float = 0f,
@@ -1654,6 +1657,7 @@ class RawDemosaicProcessor {
                 exposureBias = exposureBias,
                 rawExposureCompensation = rawExposureCompensation,
                 rawAutoExposure = rawAutoExposure,
+                rawMeteringMode = rawMeteringMode,
                 rawHighlightsAdjustment = rawHighlightsAdjustment,
                 rawShadowsAdjustment = rawShadowsAdjustment,
                 rawBlackPointCorrection = rawBlackPointCorrection,
@@ -1815,6 +1819,7 @@ class RawDemosaicProcessor {
         rawDemosaicAlgorithm: RawDemosaicAlgorithm = RawDemosaicAlgorithm.DEFAULT,
         monochromeMode: Boolean = false,
         monochromeFilter: MonochromeOpticalFilter = MonochromeOpticalFilter.DEFAULT,
+        monochromeToneStyle: MonochromeToneStyle = MonochromeToneStyle.DEFAULT,
     ): RawDngCaptureProfileResult? = withContext(glDispatcher) {
         var preparedResult: RawDngCaptureProfileResult? = null
         try {
@@ -1885,7 +1890,7 @@ class RawDemosaicProcessor {
                 rawToneMappingParameters = RawToneMappingParameters.DEFAULT.withProfileToneMapMode(
                     RawProfileToneMapMode.Default
                 ).withAdaptiveExposureMode(RawAdaptiveExposureMode.OFF)
-                    .withMonochrome(monochromeMode, monochromeFilter),
+                    .withMonochrome(monochromeMode, monochromeFilter, monochromeToneStyle),
                 rawBlackBorderCrop = rawBlackBorderCrop,
                 rawDemosaicAlgorithm = if (monochromeMode) RawDemosaicAlgorithm.SABRE_RESOLVE else rawDemosaicAlgorithm,
                 captureHdrNetMaxRatio = hdrNetMaxRatio,
@@ -1911,6 +1916,7 @@ class RawDemosaicProcessor {
         exposureBias: Float = 0f,
         rawExposureCompensation: Float = 0f,
         rawAutoExposure: Boolean = false,
+        rawMeteringMode: MeteringMode? = null,
         rawHighlightsAdjustment: Float = 0f,
         rawShadowsAdjustment: Float = 0f,
         rawBlackPointCorrection: Float = 0f,
@@ -1970,6 +1976,7 @@ class RawDemosaicProcessor {
                 exposureBias = exposureBias,
                 rawExposureCompensation = rawExposureCompensation,
                 rawAutoExposure = rawAutoExposure,
+                rawMeteringMode = rawMeteringMode,
                 rawHighlightsAdjustment = rawHighlightsAdjustment,
                 rawShadowsAdjustment = rawShadowsAdjustment,
                 rawBlackPointCorrection = rawBlackPointCorrection,
@@ -2043,6 +2050,7 @@ class RawDemosaicProcessor {
         exposureBias: Float = 0f,
         rawExposureCompensation: Float = 0f,
         rawAutoExposure: Boolean = false,
+        rawMeteringMode: MeteringMode? = null,
         rawHighlightsAdjustment: Float = 0f,
         rawShadowsAdjustment: Float = 0f,
         rawBlackPointCorrection: Float = 0f,
@@ -2147,6 +2155,7 @@ class RawDemosaicProcessor {
                 exposureBias = exposureBias,
                 rawExposureCompensation = rawExposureCompensation,
                 rawAutoExposure = rawAutoExposure,
+                rawMeteringMode = rawMeteringMode,
                 rawHighlightsAdjustment = rawHighlightsAdjustment,
                 rawShadowsAdjustment = rawShadowsAdjustment,
                 rawBlackPointCorrection = rawBlackPointCorrection,
@@ -2225,6 +2234,7 @@ class RawDemosaicProcessor {
         exposureBias: Float = 0f,
         rawExposureCompensation: Float = 0f,
         rawAutoExposure: Boolean = false,
+        rawMeteringMode: MeteringMode? = null,
         rawHighlightsAdjustment: Float = 0f,
         rawShadowsAdjustment: Float = 0f,
         rawBlackPointCorrection: Float = 0f,
@@ -2586,6 +2596,12 @@ class RawDemosaicProcessor {
                     .resolveSelection(rawNoiseProfileId),
             )
         }
+        if (rawMeteringMode != null && actualMetadata != null) {
+            actualMetadata = actualMetadata.copy(
+                exposureMetering = actualMetadata.exposureMetering.withModeOverride(rawMeteringMode),
+                captureCfaMeter = null,
+            )
+        }
         // A source left without a usable noise model (no NoiseProfile and no evaluable selected
         // profile) takes the app's calibrated fallback profile at its own ISO.
         actualMetadata = actualMetadata?.withFallbackNoiseProfile(
@@ -2737,19 +2753,20 @@ class RawDemosaicProcessor {
             null
         }
         val droAllowed = activeProfilePgtm == null
+        val meteringOverrideActive = rawMeteringMode != null
         // Dynamic Range Optimization (DRO) runs as an independent engine-agnostic local gain
         // stage whenever no Standard Profile PGTM owns the local tone mapping slot.
         val regeneratePhotonPgtm = droAllowed && photonHdrRequested &&
-            (forceRegeneratePhotonPgtm || !hasReusablePhotonPgtm)
+            (forceRegeneratePhotonPgtm || meteringOverrideActive || !hasReusablePhotonPgtm)
         val regenerateQualcommAdrcPgtm = droAllowed && qualcommAdrcRequested &&
-            (forceRegeneratePhotonPgtm || !hasReusableQualcommAdrcPgtm)
+            (forceRegeneratePhotonPgtm || meteringOverrideActive || !hasReusableQualcommAdrcPgtm)
         val regenerateGoogleLtmPgtm = droAllowed && googleLtmRequested &&
-            (forceRegeneratePhotonPgtm || googleLtmProfileMap == null)
+            (forceRegeneratePhotonPgtm || meteringOverrideActive || googleLtmProfileMap == null)
         val autoExposureActive = !captureProfilePass &&
             rawAutoExposure &&
             adaptiveExposureMode == RawAdaptiveExposureMode.OFF &&
             droAllowed
-        val persistedAutoExposureLongGain = if (autoExposureActive) {
+        val persistedAutoExposureLongGain = if (autoExposureActive && !meteringOverrideActive) {
             val ratio = photonHdrRatio?.takeIf { it.isFinite() && it >= 1f }
             val shortGain = photonSourceToShortGain?.takeIf { it.isFinite() && it > 0f }
             val canMeterForRefresh = actualMetadata.iso > 0 && actualMetadata.shutterSpeed > 0L &&
@@ -3121,10 +3138,21 @@ class RawDemosaicProcessor {
             metadata = actualMetadata,
             dcpRenderPlan = activeDcpRenderPlan,
         )
+        val monochromeCamToSrgb = if (isMonochromePipeline) {
+            MonochromeOpticalFilter.buildWhiteBalancedCameraToSrgbMatrix(
+                cameraToProPhoto = resolveLinearColorCorrectionMatrix(
+                    metadata = actualMetadata,
+                    dcpRenderPlan = activeDcpRenderPlan,
+                ),
+                cameraWhite = linearCameraWhite,
+            )
+        } else {
+            null
+        }
         val directCameraInput = !isMonochromePipeline && targetCamera != null &&
             (!cameraColorMatchingEnabled || actualMetadata.cameraCalibration == null)
         val sourceColorCorrectionMatrix = if (isMonochromePipeline) {
-            monochromeFilter.buildCameraToMonochromeMatrix(linearCameraWhite)
+            MonochromeOpticalFilter.buildWhiteBalanceMatrix(linearCameraWhite)
         } else if (directCameraInput) {
             EquivalentCameraCalibration.whiteBalanceTransform(actualMetadata)
         } else if ((colorEngine.usesCameraInputDomain) &&
@@ -3344,7 +3372,7 @@ class RawDemosaicProcessor {
                             height = actualHeight,
                             highlightReconstructionEnabled = rawDomainHighlightReconstructionEnabled,
                             monochromeLumaPriority = isMonochromePipeline,
-                            monochromeWeights = monochromeFilter.weights,
+                            monochromeWeights = MonochromeOpticalFilter.STANDARD.weights,
                         )
                     }
                 }
@@ -3500,11 +3528,11 @@ class RawDemosaicProcessor {
                 val refreshSourceExposure = refreshLegacyExposure && canMeterExposure &&
                     DngBaselineExposure.sanitize(actualMetadata.baselineExposure) != 0f
                 val exposureOverride = when {
-                    persistedSourceToShortGain != null && persistedHdrRatio != null && !refreshSourceExposure ->
+                    !meteringOverrideActive && persistedSourceToShortGain != null && persistedHdrRatio != null && !refreshSourceExposure ->
                         persistedSourceToShortGain to persistedHdrRatio
                     // Old recipes can contain a ratio alone. Preserve their default short gain
                     // when the source DNG also lacks the physical exposure needed for metering.
-                    persistedHdrRatio != null && !canMeterExposure -> 1f to persistedHdrRatio
+                    !meteringOverrideActive && persistedHdrRatio != null && !canMeterExposure -> 1f to persistedHdrRatio
                     else -> null
                 }
                 val preferences = if (exposureOverride == null || regenerateGoogleLtmPgtm) {
@@ -3695,6 +3723,7 @@ class RawDemosaicProcessor {
                         rawBlackPointCorrection = rawBlackPointCorrection,
                         rawWhitePointCorrection = rawWhitePointCorrection,
                         rawToneMappingParameters = rawToneMappingParameters,
+                        monochromeCamToSrgb = monochromeCamToSrgb,
                     ),
                 ) ?: return@withContext null
                 return@withContext RawHdrRenderResult(
@@ -3870,6 +3899,7 @@ class RawDemosaicProcessor {
                     rawBlacksAdjustment = rawBlackPointCorrection,
                     rawWhitesAdjustment = rawWhitePointCorrection,
                     rawToneMappingParameters = rawToneMappingParameters,
+                    monochromeCamToSrgb = monochromeCamToSrgb,
                     applyProfileGainTableMap =
                         hasProfileGainTableMap && colorEngine != RawRenderingEngine.DarktableFilmic,
                     viewportWidth = toneWidth,
@@ -3901,6 +3931,7 @@ class RawDemosaicProcessor {
                             profileExposureUniforms = combinedProfileExposureUniforms,
                             enableShadowMatch = enableHdrShadowMatch,
                             rawToneMappingParameters = rawToneMappingParameters,
+                            monochromeCamToSrgb = monochromeCamToSrgb,
                             applyProfileGainTableMap = hasProfileGainTableMap,
                             coordinateInput = if (enableHdrShadowMatch) {
                                 RawEngineTonePass.HdrCoordinateInput(
@@ -4106,6 +4137,7 @@ class RawDemosaicProcessor {
                             profileExposureUniforms = profileExposureUniforms,
                             enableShadowMatch = enableHdrShadowMatch,
                             rawToneMappingParameters = rawToneMappingParameters,
+                            monochromeCamToSrgb = monochromeCamToSrgb,
                             applyProfileGainTableMap = hasProfileGainTableMap,
                             applyDcpHueSatMap = deferDcpHueSatUntilAfterPgtm,
                         )
@@ -4400,7 +4432,7 @@ class RawDemosaicProcessor {
                             globalOriginX = working.left,
                             globalOriginY = working.top,
                             monochromeLumaPriority = config.rawToneMappingParameters.monochromeMode,
-                            monochromeWeights = config.rawToneMappingParameters.monochromeFilter.weights,
+                            monochromeWeights = MonochromeOpticalFilter.STANDARD.weights,
                         )
                     }
                 }
@@ -4652,6 +4684,7 @@ class RawDemosaicProcessor {
                     rawBlacksAdjustment = config.rawBlackPointCorrection,
                     rawWhitesAdjustment = config.rawWhitePointCorrection,
                     rawToneMappingParameters = config.rawToneMappingParameters,
+                    monochromeCamToSrgb = config.monochromeCamToSrgb,
                     applyProfileGainTableMap = config.hasProfileGainTableMap,
                     globalOriginX = working.left,
                     globalOriginY = working.top,
@@ -4693,6 +4726,7 @@ class RawDemosaicProcessor {
                         enableShadowMatch = config.enableHdrShadowMatch,
                         shadowMatchGain = tiledShadowMatchGain,
                         rawToneMappingParameters = config.rawToneMappingParameters,
+                        monochromeCamToSrgb = config.monochromeCamToSrgb,
                         applyProfileGainTableMap = config.hasProfileGainTableMap,
                         applyDcpHueSatMap = config.deferDcpHueSatUntilAfterPgtm,
                         globalOriginX = working.left,
@@ -7003,6 +7037,7 @@ class RawDemosaicProcessor {
         rawBlacksAdjustment: Float = 0f,
         rawWhitesAdjustment: Float = 0f,
         rawToneMappingParameters: RawToneMappingParameters = RawToneMappingParameters.DEFAULT,
+        monochromeCamToSrgb: FloatArray? = null,
         applyProfileGainTableMap: Boolean = metadata.profileGainTableMap?.isValid == true,
         globalOriginX: Int = 0,
         globalOriginY: Int = 0,
@@ -7039,6 +7074,7 @@ class RawDemosaicProcessor {
                 globalWidth = globalWidth,
                 globalHeight = globalHeight,
                 rawToneMappingParameters = rawToneMappingParameters,
+                monochromeCamToSrgb = monochromeCamToSrgb,
                 outputTransform = outputTransform,
                 viewportWidth = viewportWidth,
                 viewportHeight = viewportHeight
@@ -7159,6 +7195,7 @@ class RawDemosaicProcessor {
         fullImageWidth: Int,
         fullImageHeight: Int,
         rawToneMappingParameters: RawToneMappingParameters,
+        monochromeCamToSrgb: FloatArray? = null,
         outputTransform: FloatArray,
         viewportWidth: Int,
         viewportHeight: Int,
@@ -7192,6 +7229,7 @@ class RawDemosaicProcessor {
                 leicaRenderPlan = leicaRenderPlan,
                 oppoFrame = oppoFrame,
                 fotufilm = fotufilm,
+                monochromeCamToSrgb = monochromeCamToSrgb,
                 bindProfileGainTable = { program ->
                     if (metadata != null) {
                         bindProfileGainTableMap(
@@ -7240,6 +7278,7 @@ class RawDemosaicProcessor {
         leicaRenderPlan = config.leicaRenderPlan,
         oppoFrame = config.oppoFrame,
         fotufilm = config.fotufilm,
+        monochromeCamToSrgb = config.monochromeCamToSrgb,
         bindProfileGainTable = { program ->
             bindProfileGainTableMap(
                 program = program,
@@ -7648,6 +7687,7 @@ class RawDemosaicProcessor {
         profileExposureUniforms: ProfileExposureUniforms,
         enableShadowMatch: Boolean,
         rawToneMappingParameters: RawToneMappingParameters,
+        monochromeCamToSrgb: FloatArray? = null,
         applyProfileGainTableMap: Boolean,
         applyDcpHueSatMap: Boolean = false,
         coordinateInput: RawEngineTonePass.HdrCoordinateInput? = null,
@@ -7689,6 +7729,7 @@ class RawDemosaicProcessor {
                         canonRenderPlan = canonRenderPlan,
                         leicaRenderPlan = leicaRenderPlan,
                         oppoFrame = oppoFrame,
+                        monochromeCamToSrgb = monochromeCamToSrgb,
                         bindProfileGainTable = { program ->
                             bindProfileGainTableMap(
                                 program = program,

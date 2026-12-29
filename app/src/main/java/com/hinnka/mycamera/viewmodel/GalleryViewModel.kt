@@ -22,6 +22,7 @@ import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.data.ContentRepository
 import com.hinnka.mycamera.gallery.DetailTileCache
 import com.hinnka.mycamera.gallery.DetailTileSource
@@ -59,6 +60,7 @@ import com.hinnka.mycamera.ml.DepthModel
 import com.hinnka.mycamera.ml.DepthModelManager
 import com.hinnka.mycamera.model.CameraPreset
 import com.hinnka.mycamera.model.ColorRecipeParams
+import com.hinnka.mycamera.model.LutSelectorMode
 import com.hinnka.mycamera.model.toEffectParams
 import com.hinnka.mycamera.model.withoutIndependentEffects
 import com.hinnka.mycamera.processor.DenoiseStrength
@@ -309,8 +311,24 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _editLook = MutableStateFlow(GalleryEditLook())
     internal val editLook = _editLook.asStateFlow()
     private var editLutLoadJob: Job? = null
-    var editActivePresetId = MutableStateFlow<String?>(null)
-        private set
+    private val _editLookMode = MutableStateFlow(userPreferencesRepository.current.galleryEditLookMode)
+    val editLookMode: StateFlow<LutSelectorMode> = _editLookMode.asStateFlow()
+    private var editLookModeSelectionGeneration = 0
+    private val _preferredEditPresetId = MutableStateFlow<String?>(null)
+    val preferredEditPresetId: StateFlow<String?> = _preferredEditPresetId.asStateFlow()
+
+    fun setEditLookMode(mode: LutSelectorMode) {
+        if (_editLookMode.value == mode) return
+        editLookModeSelectionGeneration++
+        _editLookMode.value = mode
+        viewModelScope.launch {
+            userPreferencesRepository.update { galleryEditLookMode = mode }
+        }
+    }
+
+    fun setPreferredEditPresetId(presetId: String?) {
+        _preferredEditPresetId.value = presetId
+    }
 
     var editSyncAdjustmentsToLut by mutableStateOf(false)
         private set
@@ -431,6 +449,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
     var editRawExposureCompensation = MutableStateFlow(0f)
     var editRawAutoExposure = MutableStateFlow(false)
+        private set
+    var editRawMeteringMode = MutableStateFlow<MeteringMode?>(null)
         private set
     var editRawHighlightsAdjustment = MutableStateFlow(0f)
         private set
@@ -930,6 +950,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         private set
 
     init {
+        val initialEditLookModeGeneration = editLookModeSelectionGeneration
+        viewModelScope.launch {
+            val persistedMode = userPreferencesRepository.userPreferences.first().galleryEditLookMode
+            if (editLookModeSelectionGeneration == initialEditLookModeGeneration) {
+                _editLookMode.value = persistedMode
+            }
+        }
         // 检查系统相册权限
         StartupTrace.measure("GalleryViewModel.checkGalleryPermission") {
             checkGalleryPermission()
@@ -1307,6 +1334,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (metadata == null) return false
         return editRawExposureCompensation.value == (metadata.rawExposureCompensation ?: 0f) &&
             editRawAutoExposure.value == (metadata.rawAutoExposure == true) &&
+            editRawMeteringMode.value == metadata.rawMeteringMode &&
             editRawHighlightsAdjustment.value == (metadata.rawHighlightsAdjustment ?: 0f) &&
             editRawShadowsAdjustment.value == (metadata.rawShadowsAdjustment ?: 0f) &&
             editRawLensShadingCorrectionEnabled.value == resolveRawLensShadingCorrectionForEdit(metadata) &&
@@ -1591,6 +1619,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             editRawExposureCompensation.value = m.rawExposureCompensation ?: 0f
             editRawAutoExposure.value = m.rawAutoExposure == true
+            editRawMeteringMode.value = m.rawMeteringMode
             editRawHighlightsAdjustment.value = m.rawHighlightsAdjustment ?: 0f
             editRawShadowsAdjustment.value = m.rawShadowsAdjustment ?: 0f
             editRawBlackPointCorrection.value = m.rawBlackPointCorrection ?: 0f
@@ -2206,6 +2235,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private fun applyRawDevelopMetadataToEditState(metadata: MediaMetadata) {
         editRawExposureCompensation.value = metadata.rawExposureCompensation ?: 0f
         editRawAutoExposure.value = metadata.rawAutoExposure == true
+        editRawMeteringMode.value = metadata.rawMeteringMode
         editRawHighlightsAdjustment.value = metadata.rawHighlightsAdjustment ?: 0f
         editRawShadowsAdjustment.value = metadata.rawShadowsAdjustment ?: 0f
         editRawLensShadingCorrectionEnabled.value = resolveRawLensShadingCorrectionForEdit(metadata)
@@ -2281,7 +2311,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         isEditing = true
         editSyncAdjustmentsToLut = false
-        editActivePresetId.value = null
+        _preferredEditPresetId.value = null
         publishEditLook(restoreEditLook(currentMediaMetadata), targetPhoto.isVideo)
         val defaultSharpening = if (isRawMedia(targetPhoto) && currentMediaMetadata?.hasAiDenoisedBase != true) {
             RawSharpeningDefaults.DEFAULT_STRENGTH
@@ -2323,6 +2353,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 )
                 editRawExposureCompensation.value = metadata.rawExposureCompensation ?: 0f
                 editRawAutoExposure.value = metadata.rawAutoExposure == true
+                editRawMeteringMode.value = metadata.rawMeteringMode
                 editRawHighlightsAdjustment.value = metadata.rawHighlightsAdjustment ?: 0f
                 editRawShadowsAdjustment.value = metadata.rawShadowsAdjustment ?: 0f
                 editRawBlackPointCorrection.value = metadata.rawBlackPointCorrection ?: 0f
@@ -2354,6 +2385,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 editChromaNoiseReduction.value = 0f
                 editRawExposureCompensation.value = 0f
                 editRawAutoExposure.value = false
+                editRawMeteringMode.value = null
                 editRawHighlightsAdjustment.value = 0f
                 editRawShadowsAdjustment.value = 0f
                 editRawBlackPointCorrection.value = 0f
@@ -2506,7 +2538,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editVideoProfileDetected = false
         editVideoProfileOverride = null
         editSyncAdjustmentsToLut = false
-        editActivePresetId.value = null
+        _preferredEditPresetId.value = null
         editLutLoadJob?.cancel()
         _editLook.value = GalleryEditLook()
         editFrameId.value = null
@@ -2518,6 +2550,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editMirrorHorizontal.value = false
         editRawExposureCompensation.value = 0f
         editRawAutoExposure.value = false
+        editRawMeteringMode.value = null
         editRawHighlightsAdjustment.value = 0f
         editRawShadowsAdjustment.value = 0f
         editRawBlackPointCorrection.value = 0f
@@ -2819,24 +2852,55 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 时覆盖，非 RAW 照片没有这些参数，保留底稿值。
      */
     fun createPresetFromCurrentEdit(base: CameraPreset): CameraPreset {
-        val sourcePhoto = getCurrentPhoto()?.let { it.relatedPhoto ?: it }
-        val sourceIsRaw = sourcePhoto?.let(::isRawMedia) == true
+        val currentPhoto = getCurrentPhoto()
+        val isVideo = currentPhoto?.isVideo == true
+        val sourcePhoto = currentPhoto?.let { it.relatedPhoto ?: it }
+        val sourceIsRaw = !isVideo && sourcePhoto?.let(::isRawMedia) == true
         val look = editLook.value
         val effectiveRecipe = look.recipe
         val lookPreset = base.copy(
             lutId = PhotoColorMatch.transferable(look.lutId),
             colorRecipe = effectiveRecipe.withoutIndependentEffects(),
             effects = effectiveRecipe.toEffectParams(),
-            frameId = editFrameId.value,
+            frameId = if (isVideo) base.frameId else editFrameId.value,
         )
         if (!sourceIsRaw) return lookPreset
 
         val toneMapping = editRawToneMappingParameters.value
+        val lensId = currentMediaMetadata?.cameraId ?: sourcePhoto.metadata?.cameraId
+        val calibrationUnchanged =
+            editRawCalibrationDcpId.value == base.rawCalibrationDcpIdForLens(lensId)
+        val resolvedAdaptiveExposureMode = if (toneMapping.monochromeMode) {
+            base.rawAdaptiveExposureMode
+        } else {
+            CameraPreset.normalizeRawAdaptiveExposureMode(
+                toneMapping.adaptiveExposureMode.persistedValue
+            ).persistedValue
+        }
+        val resolvedAutoExposureEnabled = if (toneMapping.monochromeMode ||
+            toneMapping.adaptiveExposureMode == RawAdaptiveExposureMode.OFF
+        ) {
+            editRawAutoExposure.value
+        } else {
+            base.rawAutoExposureEnabled
+        }
+        val resolvedMeteringMode = (editRawMeteringMode.value ?: MeteringMode.SYSTEM_DEFAULT).name
         return lookPreset.copy(
+            rawAdaptiveExposureMode = resolvedAdaptiveExposureMode,
+            rawAutoExposureEnabled = resolvedAutoExposureEnabled,
+            rawMeteringMode = resolvedMeteringMode,
             rawDcpId = editRawDcpId.value,
             rawDcpIdsByLens = emptyMap(),
-            rawCalibrationDcpId = editRawCalibrationDcpId.value,
-            rawCalibrationDcpIdsByLens = emptyMap(),
+            rawCalibrationDcpId = if (calibrationUnchanged) {
+                base.rawCalibrationDcpId
+            } else {
+                editRawCalibrationDcpId.value
+            },
+            rawCalibrationDcpIdsByLens = if (calibrationUnchanged) {
+                base.rawCalibrationDcpIdsByLens
+            } else {
+                emptyMap()
+            },
             rawHncsProfileId = editRawHncsProfileId.value,
             rawHncsRenderIntent = editRawHncsRenderIntent.value.assetValue,
             rawHncsFilmCurveMode = editRawHncsFilmCurveMode.value.persistedValue,
@@ -2912,7 +2976,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         val presetRecipe = preset.effects.applyTo(preset.colorRecipe).deepCopy()
         editSyncAdjustmentsToLut = false
-        editActivePresetId.value = preset.id
+        _preferredEditPresetId.value = preset.id
         publishEditLook(GalleryEditLook.fromPreset(lutId, presetRecipe), loadConfig = isVideo)
 
         if (!isVideo) {
@@ -2935,7 +2999,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val targetShadows = preset.rawShadowsAdjustment
         val targetBlacks = preset.rawBlackPointCorrection
         val targetWhites = preset.rawWhitePointCorrection
+        val isMonochrome = editRawToneMappingParameters.value.monochromeMode
+        val targetAdaptiveExposureMode = if (isMonochrome) {
+            RawAdaptiveExposureMode.OFF
+        } else {
+            preset.resolvedRawAdaptiveExposureMode()
+        }
+        val targetAutoExposure = if (isMonochrome) {
+            preset.rawAutoExposureEnabled
+        } else {
+            targetAdaptiveExposureMode == RawAdaptiveExposureMode.OFF && preset.rawAutoExposureEnabled
+        }
+        val targetMeteringMode = preset.resolvedRawMeteringMode()
+            .takeUnless { it == MeteringMode.SYSTEM_DEFAULT }
         val targetToneMapping = editRawToneMappingParameters.value
+            .withAdaptiveExposureMode(targetAdaptiveExposureMode)
             .withEngineToneCurveFrom(preset.rawEngineToneCurve())
             .copy(
                 useFilmToneMap = preset.rawFilmToneMap,
@@ -2970,6 +3048,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 editNoiseReduction.value != targetNoiseReduction ||
                 editChromaNoiseReduction.value != targetChromaNoiseReduction ||
                 editRawExposureCompensation.value != targetExposure ||
+                editRawAutoExposure.value != targetAutoExposure ||
+                editRawMeteringMode.value != targetMeteringMode ||
                 editRawHighlightsAdjustment.value != targetHighlights ||
                 editRawShadowsAdjustment.value != targetShadows ||
                 editRawBlackPointCorrection.value != targetBlacks ||
@@ -2990,6 +3070,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         editNoiseReduction.value = targetNoiseReduction
         editChromaNoiseReduction.value = targetChromaNoiseReduction
         editRawExposureCompensation.value = targetExposure
+        editRawAutoExposure.value = targetAutoExposure
+        editRawMeteringMode.value = targetMeteringMode
         editRawHighlightsAdjustment.value = targetHighlights
         editRawShadowsAdjustment.value = targetShadows
         editRawBlackPointCorrection.value = targetBlacks
@@ -3028,11 +3110,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         val targetEngine = RawRenderingEngine.fromPersistedName(preset.rawRenderingEngine)
         val tone = editRawToneMappingParameters.value
+        val targetAdaptiveExposureMode = if (tone.monochromeMode) {
+            RawAdaptiveExposureMode.OFF
+        } else {
+            preset.resolvedRawAdaptiveExposureMode()
+        }
+        val autoExposureMatches = if (tone.monochromeMode || targetAdaptiveExposureMode == RawAdaptiveExposureMode.OFF) {
+            editRawAutoExposure.value == preset.rawAutoExposureEnabled
+        } else {
+            true
+        }
+        val meteringModeMatches =
+            (editRawMeteringMode.value ?: MeteringMode.SYSTEM_DEFAULT) == preset.resolvedRawMeteringMode()
         val targetFotufilmDocument = FotufilmDocumentStorage.decode(
             preset.rawFotufilmDocument,
             "preset ${preset.id}"
         ) ?: if (targetEngine.isFotufilm) FotufilmDocumentStorage.defaultDocument() else null
         return editRawRenderingEngine.value == targetEngine &&
+            tone.adaptiveExposureMode == targetAdaptiveExposureMode &&
+            autoExposureMatches &&
+            meteringModeMatches &&
             editRawDcpId.value == preset.rawDcpId &&
             editRawCalibrationDcpId.value == preset.rawCalibrationDcpIdForLens(lensId) &&
             editRawHncsFilmCurveMode.value == HncsFilmCurveMode.fromPersistedValue(preset.rawHncsFilmCurveMode) &&
@@ -3296,7 +3393,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawImagingTuningJson,
                     ).let { props ->
                         if (rawToneMappingParameters.monochromeMode) {
-                            props + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to rawToneMappingParameters.monochromeFilter.id)
+                            props + mapOf(
+                                MonochromeConfig.CUSTOM_PROPERTY_FILTER to rawToneMappingParameters.monochromeFilter.id,
+                                MonochromeConfig.CUSTOM_PROPERTY_CURVE to rawToneMappingParameters.monochromeToneStyle.id,
+                            )
                         } else {
                             props
                         }
@@ -3304,6 +3404,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     rawExposureCompensation = exposure,
                     rawAutoExposure = editRawAutoExposure.value &&
                         rawToneMappingParameters.adaptiveExposureMode == RawAdaptiveExposureMode.OFF,
+                    rawMeteringMode = editRawMeteringMode.value,
                     rawHighlightsAdjustment = highlights,
                     rawShadowsAdjustment = shadows,
                     rawBlackPointCorrection = blackPoint,
@@ -3411,6 +3512,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         onComplete: ((Boolean) -> Unit)? = null,
     ) {
         editRawAutoExposure.value = enabled
+        persistRawEditMetadata(mediaData, onComplete)
+    }
+
+    fun saveRawMeteringMode(
+        mediaData: MediaData,
+        mode: MeteringMode,
+        onComplete: ((Boolean) -> Unit)? = null,
+    ) {
+        editRawMeteringMode.value = mode
         persistRawEditMetadata(mediaData, onComplete)
     }
 
@@ -4113,6 +4223,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawExposureCompensation = editRawExposureCompensation.value,
                         rawAutoExposure = editRawAutoExposure.value &&
                             editRawToneMappingParameters.value.adaptiveExposureMode == RawAdaptiveExposureMode.OFF,
+                        rawMeteringMode = editRawMeteringMode.value,
                         rawHighlightsAdjustment = editRawHighlightsAdjustment.value,
                         rawShadowsAdjustment = editRawShadowsAdjustment.value,
                         rawBlackPointCorrection = editRawBlackPointCorrection.value,
@@ -4137,7 +4248,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawRenderingEngine = editRawRenderingEngine.value,
                         rawToneMappingParameters = editRawToneMappingParameters.value.normalized(),
                         customProperties = if (editRawToneMappingParameters.value.monochromeMode) {
-                            savedMetadata.customProperties + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to editRawToneMappingParameters.value.monochromeFilter.id)
+                            savedMetadata.customProperties + mapOf(
+                                MonochromeConfig.CUSTOM_PROPERTY_FILTER to editRawToneMappingParameters.value.monochromeFilter.id,
+                                MonochromeConfig.CUSTOM_PROPERTY_CURVE to editRawToneMappingParameters.value.monochromeToneStyle.id,
+                            )
                         } else {
                             savedMetadata.customProperties
                         },
@@ -4385,7 +4499,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val savedMetadata = currentMediaMetadata ?: photo.metadata ?: GalleryManager.loadMetadata(context, photo.id) ?: MediaMetadata()
         val baseLiveMetadata = buildLiveEditMetadata(photo)
         val mergedCustomProperties = if (editRawToneMappingParameters.value.monochromeMode) {
-            frameCustomProperties + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to editRawToneMappingParameters.value.monochromeFilter.id)
+            frameCustomProperties + mapOf(
+                MonochromeConfig.CUSTOM_PROPERTY_FILTER to editRawToneMappingParameters.value.monochromeFilter.id,
+                MonochromeConfig.CUSTOM_PROPERTY_CURVE to editRawToneMappingParameters.value.monochromeToneStyle.id,
+            )
         } else {
             frameCustomProperties
         }
@@ -4962,6 +5079,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                                         MonochromeConfig.CUSTOM_PROPERTY_FILTER,
                                         editRawToneMappingParameters.value.monochromeFilter.id,
                                     )
+                                    put(
+                                        MonochromeConfig.CUSTOM_PROPERTY_CURVE,
+                                        editRawToneMappingParameters.value.monochromeToneStyle.id,
+                                    )
                                 }
                             },
                         ),
@@ -4973,6 +5094,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         rawExposureCompensation = editRawExposureCompensation.value,
                         rawAutoExposure = editRawAutoExposure.value &&
                             editRawToneMappingParameters.value.adaptiveExposureMode == RawAdaptiveExposureMode.OFF,
+                        rawMeteringMode = editRawMeteringMode.value,
                         rawHighlightsAdjustment = editRawHighlightsAdjustment.value,
                         rawShadowsAdjustment = editRawShadowsAdjustment.value,
                         rawBlackPointCorrection = editRawBlackPointCorrection.value,

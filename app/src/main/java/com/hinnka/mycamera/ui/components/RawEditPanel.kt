@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.Dialog
 import android.graphics.Bitmap
+import com.hinnka.mycamera.camera.MeteringMode
 import android.hardware.camera2.CameraCharacteristics
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import com.hinnka.mycamera.ui.theme.AccentColor
@@ -41,6 +42,7 @@ import com.hinnka.mycamera.raw.DcpProfileGroup
 import com.hinnka.mycamera.raw.DcpRole
 import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.ui.camera.MonochromeOpticalFilterSelector
+import com.hinnka.mycamera.ui.camera.MonochromeToneStyleSelector
 import com.hinnka.mycamera.raw.MeteringSystem
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
@@ -154,6 +156,8 @@ fun RawEditPanel(
     onRawAdaptiveExposureModeChange: (RawAdaptiveExposureMode) -> Unit = {},
     rawAutoExposureEnabled: Boolean = false,
     onRawAutoExposureChange: (Boolean) -> Unit = {},
+    rawMeteringMode: MeteringMode = MeteringMode.SYSTEM_DEFAULT,
+    onRawMeteringModeChange: (MeteringMode) -> Unit = {},
     showDngMetadataControls: Boolean = false,
     contentMode: RawEditPanelContentMode = RawEditPanelContentMode.FULL,
     hncsFilmCurveMode: HncsFilmCurveMode = HncsFilmCurveMode.Standard,
@@ -199,9 +203,45 @@ fun RawEditPanel(
                 )
                 Spacer(modifier = Modifier.height(16.dp))
             }
+            val showMeteringMode = if (rawToneMappingParameters.monochromeMode) {
+                rawAutoExposureEnabled
+            } else {
+                rawAdaptiveExposureMode != RawAdaptiveExposureMode.OFF || rawAutoExposureEnabled
+            }
+            if (showMeteringMode) {
+                val meteringOptions = listOf(
+                    MeteringMode.SYSTEM_DEFAULT.name to stringResource(R.string.metering_system_default),
+                    MeteringMode.CENTER_WEIGHTED.name to stringResource(R.string.metering_center_weighted),
+                    MeteringMode.AVERAGE.name to stringResource(R.string.metering_average),
+                    MeteringMode.HIGHLIGHT_PRIORITY.name to stringResource(R.string.metering_highlight_priority),
+                    MeteringMode.SPOT.name to stringResource(R.string.metering_spot),
+                )
+                RawChoiceSetting(
+                    title = stringResource(R.string.metering_mode),
+                    description = stringResource(R.string.settings_raw_metering_mode_description),
+                    levels = meteringOptions,
+                    currentLevel = rawMeteringMode.name,
+                    onLevelSelected = { selected ->
+                        runCatching { MeteringMode.valueOf(selected) }
+                            .getOrNull()
+                            ?.let(onRawMeteringModeChange)
+                    },
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
         }
 
         if (rawToneMappingParameters.monochromeMode) {
+            MonochromeToneStyleSelector(
+                selectedStyle = rawToneMappingParameters.monochromeToneStyle,
+                onStyleSelected = { style ->
+                    onRawToneMappingParametersChange(
+                        rawToneMappingParameters.withMonochromeToneStyle(style),
+                    )
+                },
+                showHeader = true,
+            )
+            Spacer(modifier = Modifier.height(14.dp))
             MonochromeOpticalFilterSelector(
                 selectedFilter = rawToneMappingParameters.monochromeFilter,
                 onFilterSelected = { filter ->
@@ -210,12 +250,6 @@ fun RawEditPanel(
                     )
                 },
                 showHeader = true,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.monochrome_dedicated_curve_summary),
-                color = Color.White.copy(alpha = 0.55f),
-                fontSize = 11.sp,
             )
             Spacer(modifier = Modifier.height(12.dp))
         } else {

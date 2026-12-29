@@ -88,6 +88,7 @@ import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.MonochromeConfig
 import com.hinnka.mycamera.raw.MonochromeOpticalFilter
+import com.hinnka.mycamera.raw.MonochromeToneStyle
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawOutputUpscaleMode
 import com.hinnka.mycamera.raw.HncsProfileManager
@@ -145,9 +146,13 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
 
+const val MULTIPLE_EXPOSURE_MIN_OPACITY = 0.1f
+const val MULTIPLE_EXPOSURE_MAX_OPACITY = 1.0f
+
 data class MultipleExposureFrame(
     val index: Int,
-    val file: File
+    val file: File,
+    val opacity: Float = MULTIPLE_EXPOSURE_MAX_OPACITY
 )
 
 private data class PendingRawStackFrame(
@@ -212,6 +217,7 @@ data class MultipleExposureSessionState(
     val targetCount: Int = 2,
     val capturedCount: Int = 0,
     val frames: List<MultipleExposureFrame> = emptyList(),
+    val nextFrameOpacity: Float = MULTIPLE_EXPOSURE_MAX_OPACITY,
     val isProcessing: Boolean = false,
     val previewBitmap: Bitmap? = null
 ) {
@@ -220,6 +226,22 @@ data class MultipleExposureSessionState(
 
     val canFinish: Boolean
         get() = capturedCount >= 2 && !isProcessing
+
+    val hasCustomOpacity: Boolean
+        get() = abs(nextFrameOpacity - MULTIPLE_EXPOSURE_MAX_OPACITY) > 0.005f ||
+            frames.any { abs(it.opacity - MULTIPLE_EXPOSURE_MAX_OPACITY) > 0.005f }
+
+    val previewOverlayAlpha: Float
+        get() {
+            val capturedWeight = frames.sumOf {
+                it.opacity.coerceIn(MULTIPLE_EXPOSURE_MIN_OPACITY, MULTIPLE_EXPOSURE_MAX_OPACITY).toDouble()
+            }
+            if (capturedWeight <= 0.0) return 0f
+            val nextWeight = nextFrameOpacity
+                .coerceIn(MULTIPLE_EXPOSURE_MIN_OPACITY, MULTIPLE_EXPOSURE_MAX_OPACITY)
+                .toDouble()
+            return (capturedWeight / (capturedWeight + nextWeight)).toFloat().coerceIn(0.05f, 0.95f)
+        }
 }
 
 private fun resolvePreviewBaselineTarget(prefs: UserPreferences, rawCaptureEnabled: Boolean): BaselineColorCorrectionTarget? {
@@ -336,6 +358,10 @@ private data class PresetMatchSnapshot(
     val effects: EffectParams,
     val isProfessionalMode: Boolean,
     val frameId: String?,
+    val ultraHdrGainMapEnabled: Boolean,
+    val rawAdaptiveExposureMode: RawAdaptiveExposureMode,
+    val rawAutoExposureEnabled: Boolean,
+    val rawMeteringMode: MeteringMode,
     val rawDcpId: String?,
     val rawDcpIdsByLens: Map<String, String?>,
     val rawCalibrationDcpId: String?,
@@ -376,12 +402,20 @@ private data class PresetMatchSnapshot(
         val sharedSettingsMatch = lutId == presetLutId &&
             colorRecipeMatches &&
             effects == preset.effects &&
-            frameId == preset.frameId
+            frameId == preset.frameId &&
+            ultraHdrGainMapEnabled == preset.ultraHdrGainMapEnabled
         if (!sharedSettingsMatch) return false
 
         if (!isProfessionalMode) return true
 
-        return rawDcpId == preset.rawDcpId &&
+        val presetAdaptiveExposureMode = preset.resolvedRawAdaptiveExposureMode()
+        val rawAutoExposureMatches = rawAdaptiveExposureMode != RawAdaptiveExposureMode.OFF ||
+            rawAutoExposureEnabled == preset.rawAutoExposureEnabled
+
+        return rawAdaptiveExposureMode == presetAdaptiveExposureMode &&
+            rawAutoExposureMatches &&
+            rawMeteringMode == preset.resolvedRawMeteringMode() &&
+            rawDcpId == preset.rawDcpId &&
             rawDcpIdsByLens == preset.rawDcpIdsByLens &&
             rawCalibrationDcpId == preset.rawCalibrationDcpId &&
             rawCalibrationDcpIdsByLens == preset.rawCalibrationDcpIdsByLens &&
@@ -426,7 +460,29 @@ private data class PresetMatchSnapshot(
             }
             if (effects != preset.effects) add("effects current=$effects preset=${preset.effects}")
             if (frameId != preset.frameId) add("frameId current=$frameId preset=${preset.frameId}")
+            if (ultraHdrGainMapEnabled != preset.ultraHdrGainMapEnabled) {
+                add("ultraHdrGainMapEnabled current=$ultraHdrGainMapEnabled preset=${preset.ultraHdrGainMapEnabled}")
+            }
             if (isProfessionalMode) {
+                val presetAdaptiveExposureMode = preset.resolvedRawAdaptiveExposureMode()
+                if (rawAdaptiveExposureMode != presetAdaptiveExposureMode) {
+                    add(
+                        "rawAdaptiveExposureMode current=$rawAdaptiveExposureMode " +
+                            "preset=$presetAdaptiveExposureMode"
+                    )
+                }
+                if (rawAdaptiveExposureMode == RawAdaptiveExposureMode.OFF &&
+                    rawAutoExposureEnabled != preset.rawAutoExposureEnabled
+                ) {
+                    add(
+                        "rawAutoExposureEnabled current=$rawAutoExposureEnabled " +
+                            "preset=${preset.rawAutoExposureEnabled}"
+                    )
+                }
+                val presetMeteringMode = preset.resolvedRawMeteringMode()
+                if (rawMeteringMode != presetMeteringMode) {
+                    add("rawMeteringMode current=$rawMeteringMode preset=$presetMeteringMode")
+                }
                 if (rawDcpId != preset.rawDcpId) add("rawDcpId current=$rawDcpId preset=${preset.rawDcpId}")
                 if (rawDcpIdsByLens != preset.rawDcpIdsByLens) {
                     add("rawDcpIdsByLens current=$rawDcpIdsByLens preset=${preset.rawDcpIdsByLens}")
@@ -562,6 +618,8 @@ private data class ActivePresetMatchState(
     val prefs: UserPreferences,
     val presets: List<com.hinnka.mycamera.model.CameraPreset>,
     val isProfessionalMode: Boolean,
+    val currentCameraId: String?,
+    val sensorSizeGroup: PhotonSensorSizeGroup?,
     val lutId: String,
     val recipe: ColorRecipeParams,
     val effects: EffectParams
@@ -609,6 +667,9 @@ private data class CameraFeatureUpdate(
     val useRawMax: SettingValue<Boolean>? = null,
     val ultraHdrGainMapEnabled: SettingValue<Boolean>? = null,
     val frameId: SettingValue<String?>? = null,
+    val rawAdaptiveExposureModeOverride: SettingValue<RawAdaptiveExposureMode?>? = null,
+    val rawAutoExposureEnabled: SettingValue<Boolean>? = null,
+    val meteringMode: SettingValue<MeteringMode>? = null,
     val rawDcpId: SettingValue<String?>? = null,
     val rawDcpIdsByLens: SettingValue<Map<String, String?>>? = null,
     val rawCalibrationDcpId: SettingValue<String?>? = null,
@@ -791,14 +852,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         ) { prefs, presets, initialized ->
             if (initialized) prefs to presets else null
         },
-        state.map { it.isProfessionalMode }.distinctUntilChanged(),
+        state.map {
+            Triple(
+                it.isProfessionalMode,
+                it.currentCameraId,
+                it.getCurrentCameraInfo()?.sensorSizeGroup,
+            )
+        }.distinctUntilChanged(),
         currentLutLook
-    ) { inputs, isProfessionalMode, look ->
+    ) { inputs, modeAndLens, look ->
         inputs?.let { (prefs, presets) ->
             ActivePresetMatchState(
                 prefs = prefs,
                 presets = presets,
-                isProfessionalMode = isProfessionalMode,
+                isProfessionalMode = modeAndLens.first,
+                currentCameraId = modeAndLens.second,
+                sensorSizeGroup = modeAndLens.third,
                 lutId = look.id,
                 recipe = look.recipe,
                 effects = look.recipe.toEffectParams()
@@ -809,25 +878,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val presetApplyInProgress = MutableStateFlow(false)
 
     /**
-     * Whether the settings currently in use differ from the selected preset.
-     * Selection and matching are deliberately independent: editing a setting keeps the preset
-     * selected and only marks it as modified.
+     * 当前生效参数完全匹配的预设 ID；任意参数不匹配时立即返回 null（非选中状态）。
+     * 当存在多个参数完全相同的预设时，优先保留最近一次应用的 [UserPreferences.activePresetId]。
      */
-    val isActivePresetModified: StateFlow<Boolean> = combine(
+    val matchedPresetId: StateFlow<String?> = combine(
         activePresetMatchState,
         presetApplyInProgress
     ) { matchState, applyingPreset ->
+        val state = matchState ?: return@combine null
+        val available = state.presets.filter { it.isAvailableInMode(state.isProfessionalMode) }
         if (applyingPreset) {
-            false
+            return@combine state.prefs.activePresetId?.takeIf { id -> available.any { it.id == id } }
+        }
+        val snapshot = state.toPresetMatchSnapshot()
+        val preferred = state.prefs.activePresetId?.let { id -> available.firstOrNull { it.id == id } }
+        if (preferred != null && snapshot.matches(preferred)) {
+            preferred.id
         } else {
-            val presetId = matchState?.prefs?.activePresetId ?: return@combine false
-            val preset = matchState.presets.firstOrNull { it.id == presetId }
-                ?: return@combine false
-            preset.isAvailableInMode(matchState.isProfessionalMode) && !matchState.toPresetMatchSnapshot().matches(preset)
+            available.firstOrNull { snapshot.matches(it) }?.id
         }
     }
         .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     var draftPreset: com.hinnka.mycamera.model.CameraPreset? = null
 
@@ -853,6 +925,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         isBuiltIn: Boolean
     ): com.hinnka.mycamera.model.CameraPreset {
         val look = currentLutLook.value
+        val currentState = state.value
+        val currentPrefs = userPreferencesRepository.current
         return com.hinnka.mycamera.model.CameraPreset(
             id = id,
             name = name,
@@ -860,7 +934,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             colorRecipe = look.recipe.withoutIndependentEffects(),
             effects = look.recipe.toEffectParams(),
             frameId = currentFrameId,
-            rawDcpId = userPreferencesRepository.current.rawDcpId,
+            ultraHdrGainMapEnabled = currentPrefs.ultraHdrGainMapEnabled,
+            rawAdaptiveExposureMode = currentPrefs.rawAdaptiveExposureModeForLens(
+                currentState.currentCameraId,
+                currentState.getCurrentCameraInfo()?.sensorSizeGroup,
+            ).persistedValue,
+            rawAutoExposureEnabled = currentPrefs.rawAutoExposureEnabled,
+            rawMeteringMode = currentPrefs.meteringMode.name,
+            rawDcpId = currentPrefs.rawDcpId,
             rawDcpIdsByLens = userPreferences.value.rawDcpIdsByLens,
             rawCalibrationDcpId = userPreferencesRepository.current.rawCalibrationDcpId,
             rawCalibrationDcpIdsByLens = userPreferences.value.rawCalibrationDcpIdsByLens,
@@ -935,11 +1016,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     ): CameraFeatureUpdate {
         val sharedUpdate = CameraFeatureUpdate(
             preset = SettingValue(this),
-            frameId = SettingValue(this?.frameId)
+            frameId = SettingValue(this?.frameId),
+            ultraHdrGainMapEnabled = SettingValue(this?.ultraHdrGainMapEnabled ?: false),
         )
         if (!includeProfessionalSettings) return sharedUpdate
 
         return sharedUpdate.copy(
+            rawAdaptiveExposureModeOverride = SettingValue(this?.resolvedRawAdaptiveExposureMode()),
+            rawAutoExposureEnabled = SettingValue(this?.rawAutoExposureEnabled ?: true),
+            meteringMode = SettingValue(this?.resolvedRawMeteringMode() ?: MeteringMode.SYSTEM_DEFAULT),
             rawDcpId = SettingValue(this?.rawDcpId),
             rawDcpIdsByLens = SettingValue(this?.rawDcpIdsByLens ?: emptyMap()),
             rawCalibrationDcpId = SettingValue(this?.rawCalibrationDcpId),
@@ -1120,6 +1205,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 enabled = targetMonochromeMode,
                 frameCount = prefs.monochromeFrameCount,
                 opticalFilter = prefs.monochromeOpticalFilter,
+                toneStyle = prefs.monochromeToneStyle,
+                clarity = prefs.monochromeClarity,
+                grain = prefs.monochromeGrain,
                 reconfigureCaptureOutputIfNeeded =
                     reconfigureCameraIfNeeded &&
                         !needsCameraReopen &&
@@ -1154,6 +1242,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         update.frameId?.let {
             currentFrameId = it.value
+        }
+        update.meteringMode?.let {
+            cameraController.setMeteringMode(it.value)
         }
 
         if (update.rawDcpId != null || update.rawDcpIdsByLens != null) {
@@ -1244,6 +1335,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 useMultipleExposure = desiredUseMultipleExposure
             }
             update.frameId?.let { frameId = it.value }
+            update.rawAdaptiveExposureModeOverride?.let { rawAdaptiveExposureModeOverride = it.value }
+            update.rawAutoExposureEnabled?.let { rawAutoExposureEnabled = it.value }
+            update.meteringMode?.let { meteringMode = it.value }
             update.rawDcpId?.let { rawDcpId = it.value }
             update.rawDcpIdsByLens?.let { rawDcpIdsByLens = it.value }
             update.rawCalibrationDcpId?.let { rawCalibrationDcpId = it.value }
@@ -1312,8 +1406,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         sensorSizeGroup: PhotonSensorSizeGroup?,
         monochromeMode: Boolean = false,
         monochromeFilter: MonochromeOpticalFilter = userPrefs?.monochromeOpticalFilter ?: MonochromeOpticalFilter.DEFAULT,
+        monochromeToneStyle: MonochromeToneStyle = userPrefs?.monochromeToneStyle ?: MonochromeToneStyle.DEFAULT,
     ): RawToneMappingParameters {
-        val prefs = userPrefs ?: return RawToneMappingParameters.DEFAULT.withMonochrome(monochromeMode, monochromeFilter)
+        val prefs = userPrefs ?: return RawToneMappingParameters.DEFAULT.withMonochrome(
+            enabled = monochromeMode,
+            filter = monochromeFilter,
+            toneStyle = monochromeToneStyle,
+        )
         val adaptiveMode = if (monochromeMode) {
             RawAdaptiveExposureMode.OFF
         } else {
@@ -1321,10 +1420,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         return prefs.rawToneMappingParameters
             .withAdaptiveExposureMode(adaptiveMode)
-            .withMonochrome(monochromeMode, monochromeFilter)
+            .withMonochrome(monochromeMode, monochromeFilter, monochromeToneStyle)
     }
 
-    fun savePreset(preset: com.hinnka.mycamera.model.CameraPreset) {
+    fun savePreset(
+        preset: com.hinnka.mycamera.model.CameraPreset,
+        applyToCamera: Boolean = true,
+    ) {
         viewModelScope.launch {
             val resolvedPreset = presetMutationMutex.withLock {
                 val normalizedPreset = preset.normalizedForPersistence()
@@ -1346,27 +1448,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 normalizedPreset
             }
-            applyPreset(resolvedPreset)
+            if (applyToCamera || userPreferencesRepository.latest().activePresetId == resolvedPreset.id) {
+                applyPreset(resolvedPreset)
+            }
         }
     }
 
-    fun unsavedCameraPreset(preset: CameraPreset): CameraPreset? {
-        val matchState = activePresetMatchState.value ?: return null
-        if (!preset.isAvailableInMode(matchState.isProfessionalMode)) return null
-        if (presetApplyInProgress.value || matchState.prefs.activePresetId != preset.id) return null
-        val snapshot = matchState.toPresetMatchSnapshot()
-        if (snapshot.matches(preset)) return null
-        if (snapshot.isProfessionalMode) {
-            return createPresetFromCurrentSettings(preset.id, preset.name, preset.isBuiltIn)
-                .copy(professionalModeOnly = preset.professionalModeOnly)
+    /**
+     * 以 [base] 为底，用当前拍摄页实际生效的参数生成更新后的预设。
+     * 非专业模式下仅更新通用参数（LUT、色彩配方、特效、边框、Ultra HDR），保留原有专业模式参数。
+     */
+    fun mergeCurrentSettingsIntoPreset(base: CameraPreset): CameraPreset {
+        val currentState = state.value
+        val currentPrefs = userPreferencesRepository.current
+        if (currentState.isProfessionalMode) {
+            return createPresetFromCurrentSettings(base.id, base.name, base.isBuiltIn)
+                .copy(professionalModeOnly = base.professionalModeOnly)
         }
-        // Only merge fields this shooting mode actually applied from the preset.
-        return preset.copy(
-            lutId = snapshot.lutId,
-            colorRecipe = snapshot.colorRecipe.withoutIndependentEffects(),
-            effects = snapshot.effects,
-            frameId = snapshot.frameId,
+        val look = currentLutLook.value
+        return base.copy(
+            lutId = CameraPreset.normalizeLutId(look.id),
+            colorRecipe = look.recipe.withoutIndependentEffects(),
+            effects = look.recipe.toEffectParams(),
+            frameId = currentFrameId,
+            ultraHdrGainMapEnabled = currentPrefs.ultraHdrGainMapEnabled,
         )
+    }
+
+    fun updatePresetWithCurrentSettings(preset: CameraPreset) {
+        val updated = mergeCurrentSettingsIntoPreset(preset)
+        savePreset(updated, applyToCamera = true)
     }
 
     suspend fun exportPresetPackage(
@@ -1463,6 +1574,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             effects = effects,
             isProfessionalMode = isProfessionalMode,
             frameId = prefs.frameId,
+            ultraHdrGainMapEnabled = prefs.ultraHdrGainMapEnabled,
+            rawAdaptiveExposureMode = prefs.rawAdaptiveExposureModeForLens(currentCameraId, sensorSizeGroup),
+            rawAutoExposureEnabled = prefs.rawAutoExposureEnabled,
+            rawMeteringMode = prefs.meteringMode,
             rawDcpId = prefs.rawDcpId,
             rawDcpIdsByLens = prefs.rawDcpIdsByLens,
             rawCalibrationDcpId = prefs.rawCalibrationDcpId,
@@ -1748,6 +1863,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val capturedThumbnail = _capturedThumbnail.asStateFlow()
     private val pendingCaptureSettings = java.util.concurrent.ConcurrentHashMap<Long, CaptureSettingsSnapshot>()
     private var multipleExposureMetadata: MediaMetadata? = null
+    private var multipleExposurePreviewJob: Job? = null
     var multipleExposureState by mutableStateOf(MultipleExposureSessionState())
         private set
 
@@ -2243,10 +2359,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             camera.isRawCaptureEnabled,
                         ),
                         camera.isMonochromeMode,
-                        camera.monochromeOpticalFilter,
+                        camera.monochromeOpticalFilter to camera.monochromeToneStyle,
                     )
                 }.distinctUntilChanged(),
-            ) { prefs, dcps, (cameraTriple, isMonochromeMode, monochromeFilter) ->
+            ) { prefs, dcps, (cameraTriple, isMonochromeMode, monochromeLook) ->
+                val (monochromeFilter, monochromeToneStyle) = monochromeLook
                 val (lens, isLinearRawCapture, rawCaptureEnabled) = cameraTriple
                 val (lensId, sensorSizeGroup) = lens
                 val settings = if (!isMonochromeMode && resolvePreviewBaselineTarget(prefs, rawCaptureEnabled) == null) null else {
@@ -2258,6 +2375,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         sensorSizeGroup = sensorSizeGroup,
                         monochromeMode = isMonochromeMode,
                         monochromeFilter = monochromeFilter,
+                        monochromeToneStyle = monochromeToneStyle,
                     )
                     val effectiveProfileId = if (isMonochromeMode) {
                         null
@@ -3110,12 +3228,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val isMonochrome = settings.state.isMonochromeMode
         val monochromeFilter = settings.state.monochromeOpticalFilter
+        val monochromeToneStyle = settings.state.monochromeToneStyle
         val rawToneMappingParameters = resolveCaptureRawToneMappingParameters(
             userPrefs = userPrefs,
             cameraId = currentCameraId,
             sensorSizeGroup = settings.sensorSizeGroup,
             monochromeMode = isMonochrome,
             monochromeFilter = monochromeFilter,
+            monochromeToneStyle = monochromeToneStyle,
         )
         val defaultHdrEffectEnabled = defaultHdrEffectEnabled(
             hasEmbeddedGainmap = false,
@@ -3134,7 +3254,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val spectralFilmSettings = resolveRawSpectralFilmSettings(userPrefs)
         val baseProperties = rawProcessingMetadataProperties(userPrefs)
         val mergedProperties = if (isMonochrome) {
-            baseProperties + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id)
+            baseProperties + mapOf(
+                MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id,
+                MonochromeConfig.CUSTOM_PROPERTY_CURVE to monochromeToneStyle.id,
+            )
         } else {
             baseProperties
         }
@@ -3287,7 +3410,69 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun normalizeMultipleExposureOpacity(opacity: Float): Float {
+        val clamped = opacity.coerceIn(MULTIPLE_EXPOSURE_MIN_OPACITY, MULTIPLE_EXPOSURE_MAX_OPACITY)
+        return (clamped * 100f).roundToInt() / 100f
+    }
+
+    fun setMultipleExposureFrameOpacity(frameIndex: Int, opacity: Float) {
+        val currentState = multipleExposureState
+        if (currentState.isProcessing) return
+        val normalized = normalizeMultipleExposureOpacity(opacity)
+        var changed = false
+        val updatedFrames = currentState.frames.map { frame ->
+            if (frame.index == frameIndex) {
+                if (abs(frame.opacity - normalized) > 0.001f) {
+                    changed = true
+                    frame.copy(opacity = normalized)
+                } else {
+                    frame
+                }
+            } else {
+                frame
+            }
+        }
+        if (!changed) return
+        multipleExposureState = currentState.copy(frames = updatedFrames)
+        val sessionId = currentState.sessionId ?: return
+        if (updatedFrames.size >= 2) {
+            scheduleMultipleExposurePreviewRefresh(
+                sessionId = sessionId,
+                frames = updatedFrames,
+                debounceMs = 32L
+            )
+        }
+    }
+
+    fun setMultipleExposureNextFrameOpacity(opacity: Float) {
+        val currentState = multipleExposureState
+        if (currentState.isProcessing) return
+        val normalized = normalizeMultipleExposureOpacity(opacity)
+        if (abs(currentState.nextFrameOpacity - normalized) <= 0.001f) return
+        multipleExposureState = currentState.copy(nextFrameOpacity = normalized)
+    }
+
+    fun resetMultipleExposureOpacities() {
+        val currentState = multipleExposureState
+        if (currentState.isProcessing || !currentState.hasCustomOpacity) return
+        val resetFrames = currentState.frames.map { it.copy(opacity = MULTIPLE_EXPOSURE_MAX_OPACITY) }
+        multipleExposureState = currentState.copy(
+            frames = resetFrames,
+            nextFrameOpacity = MULTIPLE_EXPOSURE_MAX_OPACITY
+        )
+        val sessionId = currentState.sessionId ?: return
+        if (resetFrames.size >= 2) {
+            scheduleMultipleExposurePreviewRefresh(
+                sessionId = sessionId,
+                frames = resetFrames,
+                debounceMs = 0L
+            )
+        }
+    }
+
     fun cancelMultipleExposureSession() {
+        multipleExposurePreviewJob?.cancel()
+        multipleExposurePreviewJob = null
         multipleExposureState.sessionId?.let { sessionId ->
             GalleryManager.clearMultipleExposureSession(getApplication(), sessionId)
         }
@@ -3296,6 +3481,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             sessionId = null,
             capturedCount = 0,
             frames = emptyList(),
+            nextFrameOpacity = MULTIPLE_EXPOSURE_MAX_OPACITY,
             isProcessing = false,
             previewBitmap = null
         )
@@ -3303,8 +3489,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun undoLastMultipleExposureFrame() {
         val sessionId = multipleExposureState.sessionId ?: return
-        if (!GalleryManager.removeLastMultipleExposureFrame(getApplication(), sessionId)) return
-        refreshMultipleExposurePreview(sessionId)
+        if (multipleExposureState.isProcessing || multipleExposureState.capturedCount <= 0) return
+        multipleExposureState = multipleExposureState.copy(isProcessing = true)
+        CaptureProcessingQueue.enqueue(emptyList()) {
+            val context = getApplication<Application>()
+            if (multipleExposureState.sessionId != sessionId) {
+                return@enqueue
+            }
+            if (!GalleryManager.removeLastMultipleExposureFrame(context, sessionId)) {
+                multipleExposureState = multipleExposureState.copy(isProcessing = false)
+                return@enqueue
+            }
+            refreshMultipleExposurePreview(sessionId).join()
+        }
     }
 
     fun finishMultipleExposureSession() {
@@ -3329,10 +3526,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             multipleExposureState = multipleExposureState.copy(isProcessing = true)
             try {
                 val context = getApplication<Application>()
-                val composedBitmap = GalleryManager.composeMultipleExposurePhoto(context, sessionId) ?: run {
+                val frameFiles = GalleryManager.getMultipleExposureFrameFiles(context, sessionId)
+                val opacityByPath = multipleExposureState.frames.associate { it.file.absolutePath to it.opacity }
+                val frameOpacities = frameFiles.map { file ->
+                    opacityByPath[file.absolutePath] ?: MULTIPLE_EXPOSURE_MAX_OPACITY
+                }
+                val composedBitmap = GalleryManager.composeMultipleExposurePhoto(
+                    context = context,
+                    sessionId = sessionId,
+                    frameOpacities = frameOpacities
+                ) ?: run {
                     multipleExposureState = multipleExposureState.copy(isProcessing = false)
                     return@withContext
                 }
+                val actualFrameCount = frameFiles.size.coerceAtLeast(multipleExposureState.capturedCount)
                 val shouldAutoSave = userPreferencesRepository.latest().autoSaveAfterCapture
                 val photoQualityValue = userPreferencesRepository.latest().photoQuality
                 val sharpeningValue = 0f
@@ -3341,16 +3548,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
                 val photoId = GalleryManager.preparePhoto(
                     context,
-                    // preparePhoto derives output dimensions from the sensor dimensions and rotation.
-                    // The composed bitmap has already been cropped and rotated once.
+                    // The composed bitmap has already been rotated, mirrored per frame, and aligned
+                    // to the final output dimensions across any switched lenses.
                     baseMetadata.copy(
+                        width = composedBitmap.width,
+                        height = composedBitmap.height,
+                        rotation = 0,
+                        isMirrored = false,
                         captureMode = "multiple_exposure",
-                        multipleExposureFrameCount = multipleExposureState.capturedCount
+                        multipleExposureFrameCount = actualFrameCount
                     ),
                     null,
-                    previewThumbnail,
+                    composedBitmap,
                     false,
-                    1.0f
+                    1.0f,
+                    outputDimensionsFinal = true
                 ) ?: run {
                     composedBitmap.recycle()
                     multipleExposureState = multipleExposureState.copy(isProcessing = false)
@@ -3387,31 +3599,96 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.resumeVideoRecording()
     }
 
+    private fun scheduleMultipleExposurePreviewRefresh(
+        sessionId: String,
+        frames: List<MultipleExposureFrame>,
+        debounceMs: Long
+    ) {
+        multipleExposurePreviewJob?.cancel()
+        val opacities = frames.map { it.opacity }
+        multipleExposurePreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val context = getApplication<Application>()
+            val preview = GalleryManager.composeMultipleExposurePreview(
+                context = context,
+                sessionId = sessionId,
+                frameOpacities = opacities
+            )
+            if (multipleExposureState.sessionId != sessionId) {
+                preview?.recycle()
+                return@launch
+            }
+            multipleExposureState = multipleExposureState.copy(previewBitmap = preview)
+        }
+    }
+
     private fun refreshMultipleExposurePreview(sessionId: String): Job {
+        multipleExposurePreviewJob?.cancel()
+        val existingOpacityByPath = multipleExposureState.frames.associate { it.file.absolutePath to it.opacity }
         return viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
             val frameFiles = GalleryManager.getMultipleExposureFrameFiles(context, sessionId)
+            val updatedFrames = frameFiles.mapIndexed { index, file ->
+                MultipleExposureFrame(
+                    index = index + 1,
+                    file = file,
+                    opacity = existingOpacityByPath[file.absolutePath] ?: MULTIPLE_EXPOSURE_MAX_OPACITY
+                )
+            }
             val preview = if (frameFiles.isNotEmpty()) {
-                GalleryManager.composeMultipleExposurePreview(context, sessionId)
+                GalleryManager.composeMultipleExposurePreview(
+                    context = context,
+                    sessionId = sessionId,
+                    frameOpacities = updatedFrames.map { it.opacity }
+                )
             } else {
                 null
             }
+            if (multipleExposureState.sessionId != sessionId) {
+                preview?.recycle()
+                return@launch
+            }
             multipleExposureState = multipleExposureState.copy(
-                capturedCount = frameFiles.size,
-                frames = frameFiles.mapIndexed { index, file -> MultipleExposureFrame(index + 1, file) },
+                capturedCount = updatedFrames.size,
+                frames = updatedFrames,
                 previewBitmap = preview,
-                sessionId = if (frameFiles.isEmpty()) null else sessionId,
+                sessionId = if (updatedFrames.isEmpty()) null else sessionId,
                 isProcessing = false
             )
-            if (frameFiles.isEmpty()) {
+            if (updatedFrames.isEmpty()) {
                 multipleExposureMetadata = null
             }
+        }.also { multipleExposurePreviewJob = it }
+    }
+
+    private fun resolveMultipleExposureFrameTransform(
+        captureInfo: CaptureInfo,
+        characteristics: CameraCharacteristics?,
+        settings: CaptureSettingsSnapshot
+    ): Pair<Int, Boolean> {
+        val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION)
+            ?: settings.sensorOrientation
+        val lensFacing = characteristics?.get(CameraCharacteristics.LENS_FACING)
+            ?: settings.lensFacing
+        val deviceRotation = settings.deviceRotation
+        val baseRotation = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation - deviceRotation + 360) % 360
+        } else {
+            (sensorOrientation + deviceRotation) % 360
         }
+        val orientationOffset = settings.photoOrientationOffset(captureInfo)
+        val rotation = (baseRotation + orientationOffset) % 360
+        val shouldMirror = lensFacing == CameraCharacteristics.LENS_FACING_FRONT &&
+            settings.preferences.mirrorFrontCamera
+        return rotation to shouldMirror
     }
 
     private suspend fun handleMultipleExposureFrameCaptured(
         image: SafeImage,
         captureInfo: CaptureInfo,
+        characteristics: CameraCharacteristics?,
         settings: CaptureSettingsSnapshot
     ) {
         try {
@@ -3423,33 +3700,54 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val context = getApplication<Application>()
             val sessionId = multipleExposureState.sessionId ?: UUID.randomUUID().toString()
-            val frameIndex = multipleExposureState.capturedCount + 1
-            val metadata = multipleExposureMetadata ?: buildPhotoMetadata(
-                width = image.width,
-                height = image.height,
+            val existingFrameFiles = GalleryManager.getMultipleExposureFrameFiles(context, sessionId)
+            val frameIndex = existingFrameFiles.size + 1
+            val (frameRotation, frameShouldMirror) = resolveMultipleExposureFrameTransform(
                 captureInfo = captureInfo,
-                captureMode = "multiple_exposure",
-                multipleExposureFrameCount = multipleExposureState.targetCount,
+                characteristics = characteristics,
                 settings = settings
-            ).also { multipleExposureMetadata = it }
+            )
+            if (multipleExposureMetadata == null) {
+                multipleExposureMetadata = buildPhotoMetadata(
+                    width = image.width,
+                    height = image.height,
+                    captureInfo = captureInfo,
+                    captureMode = "multiple_exposure",
+                    multipleExposureFrameCount = multipleExposureState.targetCount,
+                    settings = settings
+                )
+            }
 
-            val frameFile = GalleryManager.saveMultipleExposureFrame(
+            val capturedOpacity = multipleExposureState.nextFrameOpacity
+            val existingOpacityByPath = multipleExposureState.frames.associate { it.file.absolutePath to it.opacity }
+            val savedFrame = GalleryManager.saveMultipleExposureFrame(
                 context,
                 sessionId,
                 frameIndex,
                 image,
-                metadata.rotation,
+                frameRotation,
                 settings.state.aspectRatio,
-                metadata.isMirrored,
+                frameShouldMirror,
                 settings.preferences.photoQuality
             ) ?: return
 
+            val updatedFrameFiles = GalleryManager.getMultipleExposureFrameFiles(context, sessionId)
+                .ifEmpty { listOf(savedFrame) }
+            val updatedFrames = updatedFrameFiles.mapIndexed { index, file ->
+                val opacity = if (file.absolutePath == savedFrame.absolutePath) {
+                    capturedOpacity
+                } else {
+                    existingOpacityByPath[file.absolutePath] ?: MULTIPLE_EXPOSURE_MAX_OPACITY
+                }
+                MultipleExposureFrame(index + 1, file, opacity)
+            }
+            val updatedCount = updatedFrames.size.coerceAtLeast(frameIndex)
             multipleExposureState = multipleExposureState.copy(
                 sessionId = sessionId,
-                frames = multipleExposureState.frames + MultipleExposureFrame(frameIndex, frameFile),
-                capturedCount = frameIndex
+                frames = updatedFrames,
+                capturedCount = updatedCount
             )
-            if (frameIndex >= multipleExposureState.targetCount) {
+            if (updatedCount >= multipleExposureState.targetCount) {
                 finishMultipleExposureSessionNow { markCapturedThumbnailSaved(settings, it) }
             } else {
                 refreshMultipleExposurePreview(sessionId).join()
@@ -3533,7 +3831,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         } else null
         val isMonochrome = captureState.isMonochromeMode
         val effectiveRecipe = if (isMonochrome) {
-            ColorRecipeParams(clarity = MonochromeConfig.DEFAULT_CLARITY)
+            ColorRecipeParams(
+                clarity = captureState.monochromeClarity,
+                filmGrain = captureState.monochromeGrain,
+            )
         } else {
             look.recipe
         }
@@ -3616,7 +3917,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val characteristics = first.characteristics
         val captureResult = first.captureResult
         if (settings.multipleExposure) {
-            handleMultipleExposureFrameCaptured(first.image, captureInfo, settings)
+            handleMultipleExposureFrameCaptured(first.image, captureInfo, characteristics, settings)
         } else if (photo.state.hdrBracketCapturing) {
             processHdrBracket(
                 images = photo.frames.map { it.image },
@@ -4110,6 +4411,31 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setMonochromeToneStyle(style: MonochromeToneStyle) {
+        cameraController.setMonochromeToneStyle(style)
+        viewModelScope.launch {
+            userPreferencesRepository.update {
+                monochromeToneStyle = style
+            }
+        }
+    }
+
+    fun setMonochromeClarity(clarity: Float) {
+        val normalized = MonochromeConfig.normalizeClarity(clarity)
+        cameraController.setMonochromeClarity(normalized)
+        userPreferencesRepository.updateAsync {
+            monochromeClarity = normalized
+        }
+    }
+
+    fun setMonochromeGrain(grain: Float) {
+        val normalized = MonochromeConfig.normalizeGrain(grain)
+        cameraController.setMonochromeGrain(normalized)
+        userPreferencesRepository.updateAsync {
+            monochromeGrain = normalized
+        }
+    }
+
     fun setVideoResolution(resolution: VideoResolutionPreset) {
         cameraController.setVideoResolution(resolution)
         val resolvedConfig = state.value.videoConfig
@@ -4272,14 +4598,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleFlash() {
-        cameraController.setFlashMode(
-            when (state.value.flashMode) {
+        val currentState = state.value
+        val nextMode = if (currentState.isScreenFlashSupported) {
+            if (currentState.flashMode == 0) 1 else 0
+        } else {
+            when (currentState.flashMode) {
                 0 -> 1
                 1 -> 2
                 2 -> 0
                 else -> 0
             }
-        )
+        }
+        cameraController.setFlashMode(nextMode)
+    }
+
+    fun notifyScreenFlashUiApplied(requestId: Long) {
+        cameraController.onScreenFlashUiApplied(requestId)
     }
 
     /**
@@ -5783,12 +6117,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             val isMonochromeCapture = isRawCapture && settings.state.isMonochromeMode
             val monochromeFilter = settings.state.monochromeOpticalFilter
+            val monochromeToneStyle = settings.state.monochromeToneStyle
             val rawToneMappingParameters = resolveCaptureRawToneMappingParameters(
                 userPrefs = userPrefs,
                 cameraId = currentCameraId,
                 sensorSizeGroup = settings.sensorSizeGroup,
                 monochromeMode = isMonochromeCapture,
                 monochromeFilter = monochromeFilter,
+                monochromeToneStyle = monochromeToneStyle,
             )
             val defaultHdrEffectEnabled = defaultHdrEffectEnabled(
                 hasEmbeddedGainmap = false,
@@ -5815,7 +6151,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 captureExposureCompensationEv,
             )
             val mergedCustomProps = if (isMonochromeCapture) {
-                baseCustomProps + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id)
+                baseCustomProps + mapOf(
+                    MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id,
+                    MonochromeConfig.CUSTOM_PROPERTY_CURVE to monochromeToneStyle.id,
+                )
             } else {
                 baseCustomProps
             }
@@ -6195,6 +6534,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
             val isMonochromeStack = isRawStack && settings.state.isMonochromeMode
             val monochromeFilter = settings.state.monochromeOpticalFilter
+            val monochromeToneStyle = settings.state.monochromeToneStyle
             val rawUpscaleMode = if (isMonochromeStack) {
                 RawOutputUpscaleMode.LANCZOS3
             } else {
@@ -6232,6 +6572,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 sensorSizeGroup = settings.sensorSizeGroup,
                 monochromeMode = isMonochromeStack,
                 monochromeFilter = monochromeFilter,
+                monochromeToneStyle = monochromeToneStyle,
             )
             val defaultHdrEffectEnabled = defaultHdrEffectEnabled(
                 hasEmbeddedGainmap = false,
@@ -6254,7 +6595,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 captureExposureCompensationEv,
             )
             val stackCustomProps = if (isMonochromeStack) {
-                stackBaseCustomProps + (MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id)
+                stackBaseCustomProps + mapOf(
+                    MonochromeConfig.CUSTOM_PROPERTY_FILTER to monochromeFilter.id,
+                    MonochromeConfig.CUSTOM_PROPERTY_CURVE to monochromeToneStyle.id,
+                )
             } else {
                 stackBaseCustomProps
             }
@@ -6841,6 +7185,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             enabled = prefs.captureMode == CaptureMode.PHOTO && prefs.monochromeModeEnabled,
             frameCount = prefs.monochromeFrameCount,
             opticalFilter = prefs.monochromeOpticalFilter,
+            toneStyle = prefs.monochromeToneStyle,
+            clarity = prefs.monochromeClarity,
+            grain = prefs.monochromeGrain,
             reconfigureCaptureOutputIfNeeded = false,
         )
         cameraController.setCaptureMode(

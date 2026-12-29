@@ -1,6 +1,7 @@
 package com.hinnka.mycamera.camera
 
 import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
 import android.util.Range
@@ -8,6 +9,7 @@ import android.util.Size
 import com.hinnka.mycamera.processor.PhotonSensorSizeGroup
 import com.hinnka.mycamera.raw.MonochromeConfig
 import com.hinnka.mycamera.raw.MonochromeOpticalFilter
+import com.hinnka.mycamera.raw.MonochromeToneStyle
 import com.hinnka.mycamera.raw.RawCfaCorrection
 import com.hinnka.mycamera.raw.RawMetadata
 import com.hinnka.mycamera.raw.RawProcessingMode
@@ -206,6 +208,7 @@ data class CameraInfo(
     val rawBlackBorderCrop: RawBlackBorderCrop = RawBlackBorderCrop(), // RAW 原始分辨率黑边裁切像素
     val minimumFocusDistance: Float = 0f, // 最小对焦距离 (diopters, 0 = infinity only)
     val sensorSizeGroup: PhotonSensorSizeGroup? = null, // 传感器物理尺寸分组 (small / medium / large)
+    val hasFlashUnit: Boolean = false, // 是否具备物理硬件闪光灯单元
 ) {
     fun getOpenCameraId(): String {
         if (!isVirtualIszLens) return logicalCameraId ?: cameraId
@@ -346,6 +349,9 @@ data class CameraState(
 
     //闪光灯
     val flashMode: Int = 0, // 0: off, 1: forced flash, 2: torch
+    val isHardwareFlashSupported: Boolean = false,
+    val isScreenFlashActive: Boolean = false,
+    val screenFlashRequestId: Long = 0L,
 
     // 变焦
     val zoomRatio: Float = 1.0f,
@@ -397,6 +403,9 @@ data class CameraState(
     val monochromeModeEnabled: Boolean = false,
     val monochromeFrameCount: Int = MonochromeConfig.DEFAULT_FRAME_COUNT,
     val monochromeOpticalFilter: MonochromeOpticalFilter = MonochromeOpticalFilter.DEFAULT,
+    val monochromeToneStyle: MonochromeToneStyle = MonochromeToneStyle.DEFAULT,
+    val monochromeClarity: Float = MonochromeConfig.DEFAULT_CLARITY,
+    val monochromeGrain: Float = MonochromeConfig.DEFAULT_GRAIN,
     val ultraHighResolutionFrameCount: Int = MultiFrameConfig.DEFAULT_ULTRA_HIGH_RESOLUTION_FRAME_COUNT,
     val ultraHighResolutionFrameCountsByCameraId: Map<String, Int> = emptyMap(),
     val rawCfaCorrectionModes: Map<String, String> = emptyMap(),
@@ -557,6 +566,13 @@ data class CameraState(
             )
             isRawMaxEnabled -> normalizedHdrPlusFrameCount
             else -> 1
+        }
+
+    val isScreenFlashSupported: Boolean
+        get() {
+            val isFront = getCurrentCameraInfo()?.lensFacing == CameraCharacteristics.LENS_FACING_FRONT ||
+                currentLensType == LensType.FRONT
+            return isFront && !isHardwareFlashSupported
         }
 
     /**

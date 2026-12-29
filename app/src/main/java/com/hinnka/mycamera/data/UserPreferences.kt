@@ -44,6 +44,7 @@ import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.MonochromeConfig
 import com.hinnka.mycamera.raw.MonochromeOpticalFilter
+import com.hinnka.mycamera.raw.MonochromeToneStyle
 import com.hinnka.mycamera.raw.RawAdaptiveExposureMode
 import com.hinnka.mycamera.raw.RawColorCalibrationMode
 import com.hinnka.mycamera.raw.RawDemosaicAlgorithm
@@ -501,6 +502,10 @@ class UserPreferences internal constructor(
         runCatching { LutSelectorMode.valueOf(p[K.LUT_SELECTOR_MODE] ?: LutSelectorMode.Style.name) }
             .getOrDefault(LutSelectorMode.Style)
     }) { p, v -> p[K.LUT_SELECTOR_MODE] = v.name }
+    var galleryEditLookMode: LutSelectorMode by stored({ p ->
+        runCatching { LutSelectorMode.valueOf(p[K.GALLERY_EDIT_LOOK_MODE] ?: LutSelectorMode.Style.name) }
+            .getOrDefault(LutSelectorMode.Style)
+    }) { p, v -> p[K.GALLERY_EDIT_LOOK_MODE] = v.name }
 
     // 拍摄模式：RAW / JPG MAX / RAW MAX（含旧版本 key 推导）
     private val storedUseRaw: Boolean by derived { p -> p[K.USE_RAW] ?: false }
@@ -538,6 +543,22 @@ class UserPreferences internal constructor(
     var monochromeOpticalFilter: MonochromeOpticalFilter by stored({ p ->
         MonochromeOpticalFilter.fromId(p[K.MONOCHROME_OPTICAL_FILTER])
     }) { p, v -> p[K.MONOCHROME_OPTICAL_FILTER] = v.id }
+    /** 黑白模式原生 HLG 色调曲线（标准 / 高对比度）。 */
+    var monochromeToneStyle: MonochromeToneStyle by stored({ p ->
+        MonochromeToneStyle.fromId(p[K.MONOCHROME_TONE_STYLE])
+    }) { p, v -> p[K.MONOCHROME_TONE_STYLE] = v.id }
+    /** 黑白模式清晰度（-1.0..1.0，默认 0.50 即 UI +50）。 */
+    var monochromeClarity: Float by stored({ p ->
+        MonochromeConfig.normalizeClarity(
+            p[K.MONOCHROME_CLARITY] ?: MonochromeConfig.DEFAULT_CLARITY,
+        )
+    }) { p, v -> p[K.MONOCHROME_CLARITY] = MonochromeConfig.normalizeClarity(v) }
+    /** 黑白模式颗粒强度（0.0..1.0，默认 0.0）。 */
+    var monochromeGrain: Float by stored({ p ->
+        MonochromeConfig.normalizeGrain(
+            p[K.MONOCHROME_GRAIN] ?: MonochromeConfig.DEFAULT_GRAIN,
+        )
+    }) { p, v -> p[K.MONOCHROME_GRAIN] = MonochromeConfig.normalizeGrain(v) }
     /** 使用 RAW 格式拍摄。读取结果综合 [useRawMax]/[useJpgMax]；写入只记录 RAW 开关本身。 */
     var useRaw: Boolean
         get() = when {
@@ -1091,12 +1112,16 @@ internal object PreferenceKeys {
     val MONOCHROME_MODE_ENABLED = booleanPreferencesKey("monochrome_mode_enabled")
     val MONOCHROME_FRAME_COUNT = intPreferencesKey("monochrome_frame_count")
     val MONOCHROME_OPTICAL_FILTER = stringPreferencesKey("monochrome_optical_filter")
+    val MONOCHROME_TONE_STYLE = stringPreferencesKey("monochrome_tone_style")
+    val MONOCHROME_CLARITY = floatPreferencesKey("monochrome_clarity")
+    val MONOCHROME_GRAIN = floatPreferencesKey("monochrome_grain")
     val METERING_MODE = stringPreferencesKey("metering_mode")
     val FILTER_ORDER = stringPreferencesKey("filter_order")
     val FRAME_ORDER = stringPreferencesKey("frame_order")
     val CATEGORY_ORDER = stringPreferencesKey("category_order")
     val CATEGORY_ORDER_JSON = stringPreferencesKey("category_order_json")
     val LUT_SELECTOR_MODE = stringPreferencesKey("lut_selector_mode")
+    val GALLERY_EDIT_LOOK_MODE = stringPreferencesKey("gallery_edit_look_mode")
     val CAMERA_ORIENTATION_OFFSETS = stringPreferencesKey("camera_orientation_offsets")
     val PHOTO_PREVIEW_RESOLUTIONS = stringPreferencesKey("photo_preview_resolutions")
     val PHOTO_CAPTURE_RESOLUTIONS = stringPreferencesKey("photo_capture_resolutions")

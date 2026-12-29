@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import com.hinnka.mycamera.camera.AspectRatio
+import com.hinnka.mycamera.camera.MeteringMode
 import com.hinnka.mycamera.camera.RawBlackBorderCrop
 import com.hinnka.mycamera.frame.LocationAddress
 import com.hinnka.mycamera.lut.BaselineColorCorrectionTarget
@@ -22,6 +23,7 @@ import com.hinnka.mycamera.raw.HncsFilmCurveMode
 import com.hinnka.mycamera.raw.HncsRenderIntent
 import com.hinnka.mycamera.raw.MonochromeConfig
 import com.hinnka.mycamera.raw.MonochromeOpticalFilter
+import com.hinnka.mycamera.raw.MonochromeToneStyle
 import com.hinnka.mycamera.raw.HncsProfileManager
 import com.hinnka.mycamera.raw.LumixPhotoStyle
 import com.hinnka.mycamera.raw.CanonPictureStyle
@@ -68,6 +70,7 @@ data class MediaMetadata(
     val rawChromaDenoiseValue: Float? = null,
     val rawExposureCompensation: Float? = null,
     val rawAutoExposure: Boolean? = null,
+    val rawMeteringMode: MeteringMode? = null,
     val rawHighlightsAdjustment: Float? = null,
     val rawShadowsAdjustment: Float? = null,
     val rawBlackPointCorrection: Float? = null,
@@ -170,6 +173,11 @@ data class MediaMetadata(
         get() = customProperties[MonochromeConfig.CUSTOM_PROPERTY_FILTER]
             ?.let(MonochromeOpticalFilter::fromId)
             ?: rawToneMappingParameters.monochromeFilter
+
+    val monochromeToneStyle: MonochromeToneStyle
+        get() = customProperties[MonochromeConfig.CUSTOM_PROPERTY_CURVE]
+            ?.let(MonochromeToneStyle::fromId)
+            ?: rawToneMappingParameters.monochromeToneStyle
 
     internal fun hasSameBokehSettings(other: MediaMetadata): Boolean =
         computationalAperture == other.computationalAperture &&
@@ -363,6 +371,9 @@ data class MediaMetadata(
                     },
                     rawExposureCompensation = if (obj.isNull("rawExposureCompensation")) null else obj.optDouble("rawExposureCompensation").toFloat(),
                     rawAutoExposure = obj.optCompatibleRawAutoExposure(),
+                    rawMeteringMode = if (obj.isNull("rawMeteringMode")) null else runCatching {
+                        MeteringMode.valueOf(obj.optString("rawMeteringMode"))
+                    }.getOrNull(),
                     rawHighlightsAdjustment = if (obj.isNull("rawHighlightsAdjustment")) null else obj.optDouble("rawHighlightsAdjustment").toFloat(),
                     rawShadowsAdjustment = if (obj.isNull("rawShadowsAdjustment")) null else obj.optDouble("rawShadowsAdjustment").toFloat(),
                     rawBlackPointCorrection = if (obj.isNull("rawBlackPointCorrection")) null else obj.optDouble("rawBlackPointCorrection").toFloat(),

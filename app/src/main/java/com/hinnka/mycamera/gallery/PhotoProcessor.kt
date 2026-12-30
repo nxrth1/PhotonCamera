@@ -937,7 +937,8 @@ class PhotoProcessor(
         exposureBias = metadata.exposureBias ?: 0f,
         rawExposureCompensation = metadata.rawExposureCompensation ?: 0f,
         rawAutoExposure = metadata.rawAutoExposure == true,
-        rawMeteringMode = metadata.rawMeteringMode,
+        rawMeteringMode = metadata.rawMeteringModeOverride,
+        capturedRawMeteringMode = metadata.capturedRawMeteringMode,
         rawHighlightsAdjustment = metadata.rawHighlightsAdjustment ?: 0f,
         rawShadowsAdjustment = metadata.rawShadowsAdjustment ?: 0f,
         rawBlackPointCorrection = metadata.rawBlackPointCorrection ?: 0f,
@@ -1004,7 +1005,8 @@ class PhotoProcessor(
             metadata.exposureBias ?: 0f,
             rawExposureCompensation = metadata.rawExposureCompensation ?: 0f,
             rawAutoExposure = metadata.rawAutoExposure == true,
-            rawMeteringMode = metadata.rawMeteringMode,
+            rawMeteringMode = metadata.rawMeteringModeOverride,
+            capturedRawMeteringMode = metadata.capturedRawMeteringMode,
             rawHighlightsAdjustment = metadata.rawHighlightsAdjustment ?: 0f,
             rawShadowsAdjustment = metadata.rawShadowsAdjustment ?: 0f,
             rawBlackPointCorrection = metadata.rawBlackPointCorrection ?: 0f,
@@ -1151,6 +1153,7 @@ class PhotoProcessor(
         sharpening: Float = 0f,
         useComputationalAperture: Boolean = false,
         applyFrameWatermark: Boolean = true,
+        applyLutStack: Boolean = true,
         onLutLuminanceGainMap: ((Bitmap?) -> Unit)? = null,
         lutLuminanceGainDownsample: Int = 1,
         persistBokeh: Boolean = true,
@@ -1164,7 +1167,7 @@ class PhotoProcessor(
         }
 
         try {
-            val colorCorrection = resolveColorCorrection(metadata)
+            val colorCorrection = if (applyLutStack) resolveColorCorrection(metadata) else null
             if (useComputationalAperture) {
                 metadata.computationalAperture?.let { aperture ->
                     val unblurred = result
@@ -1180,23 +1183,25 @@ class PhotoProcessor(
                 }
             }
 
-            if (onLutLuminanceGainMap != null) {
-                val lutStackResult = lutImageProcessor.applyLutStackWithLuminanceGain(
-                    result,
-                    colorCorrection.baselineLayer,
-                    colorCorrection.creativeLayer,
-                    luminanceGainDownsample = lutLuminanceGainDownsample,
-                    forDetailTiles = forDetailTiles,
-                )
-                replaceBitmap(lutStackResult.bitmap)
-                onLutLuminanceGainMap(lutStackResult.luminanceGainMap)
-            } else {
-                replaceBitmap(lutImageProcessor.applyLutStack(
-                    result,
-                    colorCorrection.baselineLayer,
-                    colorCorrection.creativeLayer,
-                    forDetailTiles = forDetailTiles,
-                ))
+            if (colorCorrection != null) {
+                if (onLutLuminanceGainMap != null) {
+                    val lutStackResult = lutImageProcessor.applyLutStackWithLuminanceGain(
+                        result,
+                        colorCorrection.baselineLayer,
+                        colorCorrection.creativeLayer,
+                        luminanceGainDownsample = lutLuminanceGainDownsample,
+                        forDetailTiles = forDetailTiles,
+                    )
+                    replaceBitmap(lutStackResult.bitmap)
+                    onLutLuminanceGainMap(lutStackResult.luminanceGainMap)
+                } else {
+                    replaceBitmap(lutImageProcessor.applyLutStack(
+                        result,
+                        colorCorrection.baselineLayer,
+                        colorCorrection.creativeLayer,
+                        forDetailTiles = forDetailTiles,
+                    ))
+                }
             }
 
             replaceBitmap(applyPostEditGeometry(result, metadata, "bitmap", recycleIntermediates = forDetailTiles))

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContentUris
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import com.hinnka.mycamera.gallery.db.GalleryMediaStore
 import com.hinnka.mycamera.utils.StartupTrace
 import com.hinnka.mycamera.utils.PLog
@@ -75,6 +76,19 @@ class GalleryRepository(private val context: Context) {
     }
 
     /**
+     * 获取最新的一张系统相册照片或视频
+     */
+    suspend fun getLatestSystemPhoto(): MediaData? = withContext(Dispatchers.IO) {
+        val latestImage = runCatching { querySystemImages(offset = 0, limit = 1).firstOrNull() }
+            .onFailure { PLog.e(TAG, "Failed to query latest system image", it) }
+            .getOrNull()
+        val latestVideo = runCatching { querySystemVideos(offset = 0, limit = 1).firstOrNull() }
+            .onFailure { PLog.e(TAG, "Failed to query latest system video", it) }
+            .getOrNull()
+        listOfNotNull(latestImage, latestVideo).maxByOrNull { it.dateAdded }
+    }
+
+    /**
      * 查询系统相册照片
      */
     suspend fun getSystemPhotos(offset: Int, limit: Int): List<MediaData> = withContext(Dispatchers.IO) {
@@ -140,6 +154,61 @@ class GalleryRepository(private val context: Context) {
         return items
     }
 
+    private fun resolveSystemImageDimensions(
+        uri: Uri,
+        displayName: String?,
+        mimeType: String?,
+        rawWidth: Int,
+        rawHeight: Int,
+        mediaStoreOrientation: Int,
+        allowExifFallback: Boolean,
+    ): Pair<Int, Int> {
+        var width = rawWidth
+        var height = rawHeight
+        val normalizedMediaStoreOrientation = ((mediaStoreOrientation % 360) + 360) % 360
+        var swapsDimensions = normalizedMediaStoreOrientation == 90 || normalizedMediaStoreOrientation == 270
+
+        if (allowExifFallback &&
+            GalleryRawSource.isImportable(displayName, mimeType) &&
+            (!swapsDimensions && normalizedMediaStoreOrientation == 0 || width <= 0 || height <= 0)
+        ) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val exif = ExifInterface(input)
+                    if (width <= 0 || height <= 0) {
+                        val exifW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                            .takeIf { it > 0 }
+                            ?: exif.getAttributeInt(ExifInterface.TAG_PIXEL_X_DIMENSION, 0)
+                        val exifH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                            .takeIf { it > 0 }
+                            ?: exif.getAttributeInt(ExifInterface.TAG_PIXEL_Y_DIMENSION, 0)
+                        if (exifW > 0 && exifH > 0) {
+                            width = exifW
+                            height = exifH
+                        }
+                    }
+                    val exifOrientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL,
+                    )
+                    if (exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                        exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                        exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                        exifOrientation == ExifInterface.ORIENTATION_TRANSVERSE
+                    ) {
+                        swapsDimensions = true
+                    }
+                }
+            }
+        }
+
+        return if (swapsDimensions && width > 0 && height > 0) {
+            height to width
+        } else {
+            width to height
+        }
+    }
+
     private fun querySystemImage(uri: Uri): MediaData? {
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -149,7 +218,11 @@ class GalleryRepository(private val context: Context) {
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
-            MediaStore.Images.Media.MIME_TYPE
+            MediaStore.Images.Media.ORIENTATION,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.BUCKET_ID,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.RELATIVE_PATH
         )
 
         return context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
@@ -166,8 +239,23 @@ class GalleryRepository(private val context: Context) {
             val sizeColumn = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
             val widthColumn = cursor.getColumnIndex(MediaStore.Images.Media.WIDTH)
             val heightColumn = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+            val orientationColumn = cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
             val mimeColumn = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+            val bucketIdColumn = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+            val bucketNameColumn = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val relativePathColumn = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
             val contentUri = uri
+            val displayName = cursor.getOptionalString(nameColumn) ?: uri.lastPathSegment ?: "image_$mediaId"
+            val mimeType = cursor.getOptionalString(mimeColumn)
+            val (width, height) = resolveSystemImageDimensions(
+                uri = contentUri,
+                displayName = displayName,
+                mimeType = mimeType,
+                rawWidth = cursor.getOptionalInt(widthColumn),
+                rawHeight = cursor.getOptionalInt(heightColumn),
+                mediaStoreOrientation = cursor.getOptionalInt(orientationColumn),
+                allowExifFallback = true,
+            )
             val displayDate = resolveSystemMediaDate(
                 dateTakenMillis = cursor.getOptionalLong(dateTakenColumn),
                 dateAddedSeconds = cursor.getOptionalLong(dateColumn),
@@ -178,14 +266,17 @@ class GalleryRepository(private val context: Context) {
                 id = "image_$mediaId",
                 uri = contentUri,
                 thumbnailUri = contentUri,
-                displayName = cursor.getOptionalString(nameColumn) ?: uri.lastPathSegment ?: "image_$mediaId",
+                displayName = displayName,
                 dateAdded = displayDate,
                 size = cursor.getOptionalLong(sizeColumn),
-                width = cursor.getOptionalInt(widthColumn),
-                height = cursor.getOptionalInt(heightColumn),
+                width = width,
+                height = height,
                 mediaType = MediaType.IMAGE,
-                mimeType = cursor.getOptionalString(mimeColumn),
-                sourceUri = contentUri
+                mimeType = mimeType,
+                sourceUri = contentUri,
+                bucketId = cursor.getOptionalString(bucketIdColumn),
+                bucketDisplayName = cursor.getOptionalString(bucketNameColumn),
+                relativePath = cursor.getOptionalString(relativePathColumn)
             )
         }
     }
@@ -226,7 +317,11 @@ class GalleryRepository(private val context: Context) {
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
-            MediaStore.Images.Media.MIME_TYPE
+            MediaStore.Images.Media.ORIENTATION,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.BUCKET_ID,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.RELATIVE_PATH
         )
         val cursor = if (limit != null || offset > 0) {
             val queryArgs = android.os.Bundle().apply {
@@ -261,12 +356,28 @@ class GalleryRepository(private val context: Context) {
                 val sizeColumn = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
                 val widthColumn = cursor.getColumnIndex(MediaStore.Images.Media.WIDTH)
                 val heightColumn = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+                val orientationColumn = cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
                 val mimeColumn = cursor.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+                val bucketIdColumn = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+                val bucketNameColumn = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                val relativePathColumn = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
 
                 while (cursor.moveToNext()) {
+                    if (limit != null && offset == 0 && items.size >= limit) break
                     try {
                         val id = cursor.getLong(idColumn)
                         val contentUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        val displayName = cursor.getOptionalString(nameColumn) ?: "image_$id"
+                        val mimeType = cursor.getOptionalString(mimeColumn)
+                        val (width, height) = resolveSystemImageDimensions(
+                            uri = contentUri,
+                            displayName = displayName,
+                            mimeType = mimeType,
+                            rawWidth = cursor.getOptionalInt(widthColumn),
+                            rawHeight = cursor.getOptionalInt(heightColumn),
+                            mediaStoreOrientation = cursor.getOptionalInt(orientationColumn),
+                            allowExifFallback = false,
+                        )
                         val displayDate = resolveSystemMediaDate(
                             dateTakenMillis = cursor.getOptionalLong(dateTakenColumn),
                             dateAddedSeconds = cursor.getOptionalLong(dateColumn),
@@ -277,14 +388,17 @@ class GalleryRepository(private val context: Context) {
                                 id = "image_$id",
                                 uri = contentUri,
                                 thumbnailUri = contentUri,
-                                displayName = cursor.getOptionalString(nameColumn) ?: "image_$id",
+                                displayName = displayName,
                                 dateAdded = displayDate,
                                 size = cursor.getOptionalLong(sizeColumn),
-                                width = cursor.getOptionalInt(widthColumn),
-                                height = cursor.getOptionalInt(heightColumn),
+                                width = width,
+                                height = height,
                                 mediaType = MediaType.IMAGE,
-                                mimeType = cursor.getOptionalString(mimeColumn),
-                                sourceUri = contentUri
+                                mimeType = mimeType,
+                                sourceUri = contentUri,
+                                bucketId = cursor.getOptionalString(bucketIdColumn),
+                                bucketDisplayName = cursor.getOptionalString(bucketNameColumn),
+                                relativePath = cursor.getOptionalString(relativePathColumn)
                             )
                         )
                     } catch (e: Exception) {
@@ -307,7 +421,10 @@ class GalleryRepository(private val context: Context) {
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.ORIENTATION,
             MediaStore.Video.Media.MIME_TYPE,
-            MediaStore.Video.Media.DURATION
+            MediaStore.Video.Media.DURATION,
+            MediaStore.Video.Media.BUCKET_ID,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.RELATIVE_PATH
         )
         val cursor = if (limit != null || offset > 0) {
             val queryArgs = android.os.Bundle().apply {
@@ -345,8 +462,12 @@ class GalleryRepository(private val context: Context) {
                 val orientationColumn = cursor.getColumnIndex(MediaStore.Video.Media.ORIENTATION)
                 val mimeColumn = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
                 val durationColumn = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                val bucketIdColumn = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
+                val bucketNameColumn = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+                val relativePathColumn = cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
 
                 while (cursor.moveToNext()) {
+                    if (limit != null && offset == 0 && items.size >= limit) break
                     try {
                         val id = cursor.getLong(idColumn)
                         val contentUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
@@ -375,6 +496,9 @@ class GalleryRepository(private val context: Context) {
                                 mimeType = mimeType,
                                 durationMs = durationMs,
                                 sourceUri = contentUri,
+                                bucketId = cursor.getOptionalString(bucketIdColumn),
+                                bucketDisplayName = cursor.getOptionalString(bucketNameColumn),
+                                relativePath = cursor.getOptionalString(relativePathColumn),
                                 metadata = MediaMetadata(
                                     mediaType = MediaType.VIDEO,
                                     dateTaken = displayDate,
@@ -408,7 +532,10 @@ class GalleryRepository(private val context: Context) {
             MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.ORIENTATION,
             MediaStore.Video.Media.MIME_TYPE,
-            MediaStore.Video.Media.DURATION
+            MediaStore.Video.Media.DURATION,
+            MediaStore.Video.Media.BUCKET_ID,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.RELATIVE_PATH
         )
 
         return context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
@@ -428,6 +555,9 @@ class GalleryRepository(private val context: Context) {
             val orientationColumn = cursor.getColumnIndex(MediaStore.Video.Media.ORIENTATION)
             val mimeColumn = cursor.getColumnIndex(MediaStore.Video.Media.MIME_TYPE)
             val durationColumn = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+            val bucketIdColumn = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_ID)
+            val bucketNameColumn = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            val relativePathColumn = cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
             val contentUri = uri
             val mimeType = cursor.getOptionalString(mimeColumn)
             val durationMs = cursor.getOptionalLong(durationColumn)
@@ -453,6 +583,9 @@ class GalleryRepository(private val context: Context) {
                 mimeType = mimeType,
                 durationMs = durationMs,
                 sourceUri = contentUri,
+                bucketId = cursor.getOptionalString(bucketIdColumn),
+                bucketDisplayName = cursor.getOptionalString(bucketNameColumn),
+                relativePath = cursor.getOptionalString(relativePathColumn),
                 metadata = MediaMetadata(
                     mediaType = MediaType.VIDEO,
                     dateTaken = displayDate,

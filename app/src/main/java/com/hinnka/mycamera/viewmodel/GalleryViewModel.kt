@@ -30,6 +30,10 @@ import com.hinnka.mycamera.frame.FrameInfo
 import com.hinnka.mycamera.gallery.GalleryManager
 import com.hinnka.mycamera.gallery.GalleryRawSource
 import com.hinnka.mycamera.gallery.GalleryEditLook
+import com.hinnka.mycamera.gallery.SystemGalleryCatalog
+import com.hinnka.mycamera.gallery.SystemGalleryClassifier
+import com.hinnka.mycamera.gallery.SystemGalleryFilter
+import com.hinnka.mycamera.gallery.SystemGalleryViewMode
 import com.hinnka.mycamera.gallery.ProcessingPhoto
 import com.hinnka.mycamera.gallery.MediaData
 import com.hinnka.mycamera.gallery.AestheticScoreRepository
@@ -128,8 +132,7 @@ data class GalleryScrollTarget(
 )
 
 private data class CopiedEditSettings(
-    val metadata: MediaMetadata,
-    val normalizedCropRect: RectF?
+    val metadata: MediaMetadata
 )
 
 private data class BokehModelChange(
@@ -170,6 +173,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
 
 
+    enum class EditSaveTarget {
+        INTERNAL,
+        OVERWRITE_ORIGINAL,
+        SAVE_AS_NEW,
+    }
+
     // 计费管理器
     private val billingManager = com.hinnka.mycamera.billing.BillingManagerImpl(application)
     val isPurchased = billingManager.isPurchased
@@ -180,9 +189,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     // 水印编辑弹窗状态
     var showWatermarkSheet by mutableStateOf(false)
 
+    private val _retainInternalPhotos = MutableStateFlow(userPreferencesRepository.current.retainInternalPhotos)
+    val retainInternalPhotos: StateFlow<Boolean> = _retainInternalPhotos.asStateFlow()
+
     // 当前选中的 Tab
-    var selectedTab by mutableStateOf(GalleryTab.PHOTON)
+    var selectedTab by mutableStateOf(
+        if (userPreferencesRepository.current.retainInternalPhotos) GalleryTab.PHOTON else GalleryTab.SYSTEM
+    )
         private set
+
+    // 系统相册视图模式（全部照片 / 相册分类）及当前激活的分类筛选
+    var systemGalleryViewMode by mutableStateOf(SystemGalleryViewMode.PHOTOS)
+        private set
+
+    private val _activeSystemFilter = MutableStateFlow<SystemGalleryFilter>(SystemGalleryFilter.All)
+    val activeSystemFilter: StateFlow<SystemGalleryFilter> = _activeSystemFilter.asStateFlow()
 
     // 照片列表
     private val _photos = MutableStateFlow<List<MediaData>>(emptyList())
@@ -193,31 +214,51 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val processingPhotos = _processingPhotos.asStateFlow()
     private val _systemPhotos = MutableStateFlow<List<MediaData>>(emptyList())
     val systemPhotos = _systemPhotos.asStateFlow()
-    val currentPhotos = combine(photos, systemPhotos, snapshotFlow { selectedTab }) { p, s, tab ->
-        if (tab == GalleryTab.PHOTON) {
+    val systemGalleryCatalog: StateFlow<SystemGalleryCatalog> = systemPhotos
+        .map { SystemGalleryClassifier.buildCatalog(it) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SystemGalleryCatalog())
+
+    val currentPhotos = combine(
+        photos,
+        systemPhotos,
+        snapshotFlow { selectedTab },
+        retainInternalPhotos,
+        activeSystemFilter,
+    ) { p, s, tab, retainInternal, systemFilter ->
+        if (retainInternal && tab == GalleryTab.PHOTON) {
             p
         } else {
-            // Optimize lookup by creating a map of sourceUri to PhotoData
-            val photonMap = mutableMapOf<String, MediaData>()
-            p.forEach { photo ->
-                photo.sourceUri?.toString()?.let { photonMap[it] = photo }
-                photo.metadata?.sourceUri?.let { photonMap[it] = photo }
-                photo.sourceUri?.lastPathSegment?.let { photonMap[it] = photo }
-                photo.metadata?.sourceUri?.toUri()?.lastPathSegment?.let { photonMap[it] = photo }
+            val filteredSystem = if (systemFilter == SystemGalleryFilter.All) {
+                s
+            } else {
+                s.filter { SystemGalleryClassifier.matches(it, systemFilter) }
             }
+            if (!retainInternal) {
+                filteredSystem
+            } else {
+                // Optimize lookup by creating a map of sourceUri to PhotoData
+                val photonMap = mutableMapOf<String, MediaData>()
+                p.forEach { photo ->
+                    photo.sourceUri?.toString()?.let { photonMap[it] = photo }
+                    photo.metadata?.sourceUri?.let { photonMap[it] = photo }
+                    photo.sourceUri?.lastPathSegment?.let { photonMap[it] = photo }
+                    photo.metadata?.sourceUri?.toUri()?.lastPathSegment?.let { photonMap[it] = photo }
+                }
 
-            s.map { systemPhoto ->
-                val photonPhoto = listOfNotNull(
-                    systemPhoto.uri.toString(),
-                    systemPhoto.sourceUri?.toString(),
-                    systemPhoto.uri.lastPathSegment,
-                    systemPhoto.sourceUri?.lastPathSegment
-                ).firstNotNullOfOrNull { key -> photonMap[key] }
-                photonPhoto?.let {
-                    systemPhoto.copy(
-                        relatedPhoto = it
-                    )
-                } ?: systemPhoto
+                filteredSystem.map { systemPhoto ->
+                    val photonPhoto = listOfNotNull(
+                        systemPhoto.uri.toString(),
+                        systemPhoto.sourceUri?.toString(),
+                        systemPhoto.uri.lastPathSegment,
+                        systemPhoto.sourceUri?.lastPathSegment
+                    ).firstNotNullOfOrNull { key -> photonMap[key] }
+                    photonPhoto?.let {
+                        systemPhoto.copy(
+                            relatedPhoto = it
+                        )
+                    } ?: systemPhoto
+                }
             }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -306,6 +347,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     var preparingEditPhotoId by mutableStateOf<String?>(null)
         private set
     private var prepareEditJob: Job? = null
+    private var transientEditImportedPhotoId: String? = null
 
     // LUT 编辑状态
     private val _editLook = MutableStateFlow(GalleryEditLook())
@@ -386,6 +428,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private var rawPhotoStates by mutableStateOf<Map<String, RawPhotoState>>(emptyMap())
     private val rawPhotoStatesMutex = Mutex()
+    private val systemPhotosLoadMutex = Mutex()
 
     // 正在刷新的照片 ID 集合
     val refreshingPhotos = mutableStateListOf<String>()
@@ -961,7 +1004,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         // 检查系统相册权限
         StartupTrace.measure("GalleryViewModel.checkGalleryPermission") {
-            checkGalleryPermission()
+            checkGalleryPermission(autoLoadSystemPhotos = false)
         }
 
         refreshLatestPhoto()
@@ -987,7 +1030,52 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
-            loadPhotos()
+            userPreferencesRepository.userPreferences
+                .map { it.retainInternalPhotos }
+                .distinctUntilChanged()
+                .collect { retainInternal ->
+                    val changed = _retainInternalPhotos.value != retainInternal
+                    if (!changed) return@collect
+                    _retainInternalPhotos.value = retainInternal
+                    if (!retainInternal) {
+                        if (selectedTab != GalleryTab.SYSTEM) {
+                            selectedTab = GalleryTab.SYSTEM
+                            galleryScrollTarget = null
+                        }
+                        if (isSelectionMode) {
+                            exitSelectionMode()
+                        }
+                        copiedEditSettings = null
+                        _hasCopiedEditSettings.value = false
+                        checkGalleryPermission(autoLoadSystemPhotos = false)
+                        if (hasGalleryPermission) {
+                            loadSystemPhotos(reset = true)
+                        } else {
+                            _latestPhoto.value = null
+                        }
+                    } else {
+                        loadPhotos(reset = true)
+                    }
+                }
+        }
+
+        viewModelScope.launch {
+            GalleryManager.systemGalleryExportedEvents.collect {
+                if (!_retainInternalPhotos.value) {
+                    checkGalleryPermission(autoLoadSystemPhotos = false)
+                    if (hasGalleryPermission) {
+                        loadSystemPhotos(reset = true)
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            if (_retainInternalPhotos.value) {
+                loadPhotos()
+            } else if (hasGalleryPermission) {
+                loadSystemPhotos(reset = true)
+            }
         }
 
         viewModelScope.launch {
@@ -1000,8 +1088,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             GalleryManager.photoLibraryChangedEvents.collect {
-                PLog.d(TAG, "photo library changed, reload photon photos")
-                loadPhotos()
+                if (_retainInternalPhotos.value) {
+                    PLog.d(TAG, "photo library changed, reload photon photos")
+                    loadPhotos()
+                }
             }
         }
 
@@ -1081,17 +1171,52 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * 切换 Tab
      */
     suspend fun selectTab(tab: GalleryTab) {
-        if (selectedTab != tab) {
+        val targetTab = if (_retainInternalPhotos.value) tab else GalleryTab.SYSTEM
+        if (selectedTab != targetTab) {
             galleryScrollTarget = null
-            selectedTab = tab
+            selectedTab = targetTab
             loadCurrentTabData()
         }
+    }
+
+    fun selectSystemViewMode(mode: SystemGalleryViewMode) {
+        if (isSelectionMode) {
+            exitSelectionMode()
+        }
+        galleryScrollTarget = null
+        systemGalleryViewMode = mode
+        if (mode == SystemGalleryViewMode.PHOTOS) {
+            _activeSystemFilter.value = SystemGalleryFilter.All
+        }
+    }
+
+    fun openSystemFilter(filter: SystemGalleryFilter) {
+        if (isSelectionMode) {
+            exitSelectionMode()
+        }
+        galleryScrollTarget = null
+        _activeSystemFilter.value = filter
+        systemGalleryViewMode = SystemGalleryViewMode.PHOTOS
+    }
+
+    fun exitSystemAlbum() {
+        if (isSelectionMode) {
+            exitSelectionMode()
+        }
+        galleryScrollTarget = null
+        _activeSystemFilter.value = SystemGalleryFilter.All
+        systemGalleryViewMode = SystemGalleryViewMode.ALBUMS
+    }
+
+    fun resetSystemGalleryFilter() {
+        _activeSystemFilter.value = SystemGalleryFilter.All
+        systemGalleryViewMode = SystemGalleryViewMode.PHOTOS
     }
 
     /**
      * 检查并更新权限状态
      */
-    fun checkGalleryPermission() {
+    fun checkGalleryPermission(autoLoadSystemPhotos: Boolean = true) {
         val context = getApplication<Application>()
         hasGalleryPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.checkSelfPermission(android.Manifest.permission.READ_MEDIA_IMAGES) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -1099,7 +1224,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         } else {
             context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
-        if (hasGalleryPermission && selectedTab == GalleryTab.SYSTEM && _systemPhotos.value.isEmpty()) {
+        if (autoLoadSystemPhotos && hasGalleryPermission && selectedTab == GalleryTab.SYSTEM && _systemPhotos.value.isEmpty()) {
             viewModelScope.launch {
                 loadSystemPhotos(reset = true)
             }
@@ -1115,23 +1240,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun loadSystemPhotosInternal() {
-        try {
-            if (_systemPhotos.value.isEmpty()) {
-                _isLoading.value = true
-            }
-            systemOffset = 0
-            hasMoreSystemPhotos = false
+        systemPhotosLoadMutex.withLock {
+            try {
+                if (_systemPhotos.value.isEmpty()) {
+                    _isLoading.value = true
+                }
+                systemOffset = 0
+                hasMoreSystemPhotos = false
 
-            val newPhotos = repository.getAllSystemPhotos()
-            _systemPhotos.value = newPhotos
-            systemOffset = newPhotos.size
-            hasMoreSystemPhotos = false
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            PLog.e(TAG, "Failed to load system photos", e)
-        } finally {
-            _isLoading.value = false
-            _isSystemLoadingMore.value = false
+                val newPhotos = repository.getAllSystemPhotos()
+                _systemPhotos.value = newPhotos
+                systemOffset = newPhotos.size
+                hasMoreSystemPhotos = false
+                if (!_retainInternalPhotos.value) {
+                    _latestPhoto.value = newPhotos.firstOrNull()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                PLog.e(TAG, "Failed to load system photos", e)
+            } finally {
+                _isLoading.value = false
+                _isSystemLoadingMore.value = false
+            }
         }
     }
 
@@ -1144,6 +1274,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun loadPhotosInternal() {
+        if (!_retainInternalPhotos.value) {
+            _isLoading.value = false
+            _isPhotonLoadingMore.value = false
+            return
+        }
         try {
             if (_photos.value.isEmpty()) _isLoading.value = true
             photonOffset = 0
@@ -1191,6 +1326,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun mergeProcessingPhotos(currentId: String? = getCurrentPhoto()?.id) {
+        if (!_retainInternalPhotos.value) {
+            _processingPhotos.value = emptyMap()
+            return
+        }
         _processingPhotos.update { it + GalleryManager.processingPhotos.value }
         _photos.value = (_photos.value.associateBy { it.id } +
             GalleryManager.processingPhotos.value.mapValues { it.value.photo })
@@ -1219,6 +1358,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (photoIds.isEmpty()) return
         _systemPhotos.update { current -> current.filterNot { it.id in photoIds } }
         selectedPhotos.removeAll { it.id in photoIds }
+        if (!_retainInternalPhotos.value) {
+            _latestPhoto.value = _systemPhotos.value.firstOrNull()
+        }
         if (currentPhotoIndex >= currentPhotos.value.size) {
             currentPhotoIndex = (currentPhotos.value.size - 1).coerceAtLeast(0)
         }
@@ -1286,6 +1428,29 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      */
     fun refreshLatestPhoto() {
         viewModelScope.launch {
+            if (!_retainInternalPhotos.value) {
+                checkGalleryPermission(autoLoadSystemPhotos = false)
+                if (hasGalleryPermission) {
+                    val latest = repository.getLatestSystemPhoto()
+                    _latestPhoto.value = latest
+                    latest?.let { item ->
+                        _systemPhotos.update { current ->
+                            if (current.none { existing -> existing.id == item.id }) {
+                                listOf(item) + current
+                            } else {
+                                current.map { existing -> if (existing.id == item.id) item else existing }
+                            }
+                        }
+                    }
+                } else {
+                    _latestPhoto.value = null
+                }
+                if (!_isInitialized.value) {
+                    _isInitialized.value = true
+                    StartupTrace.mark("GalleryViewModel.isInitialized set to true")
+                }
+                return@launch
+            }
             val photo = repository.getLatestPhoto()
             photo?.let { latest ->
                 _latestPhoto.value = latest
@@ -1392,12 +1557,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val context = getApplication<Application>()
             PLog.d(TAG, "Open external gallery content: $uri")
 
-            loadPhotos(reset = true)
-            findPhotonPhotoBySourceUri(uri)?.let { existing ->
-                selectedTab = GalleryTab.PHOTON
-                setCurrentPhotoById(existing.id)
-                onSuccess(GalleryTab.PHOTON, existing.id)
-                return@launch
+            if (_retainInternalPhotos.value) {
+                loadPhotos(reset = true)
+                findPhotonPhotoBySourceUri(uri)?.let { existing ->
+                    selectedTab = GalleryTab.PHOTON
+                    setCurrentPhotoById(existing.id)
+                    onSuccess(GalleryTab.PHOTON, existing.id)
+                    return@launch
+                }
             }
 
             val systemMedia = repository.getSystemMediaByUri(uri)
@@ -1411,6 +1578,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     loadSystemPhotos(reset = true)
                     setCurrentSystemPhotoById(systemMedia.id)
                 }
+                return@launch
+            }
+
+            if (!_retainInternalPhotos.value) {
+                PLog.w(TAG, "Internal photo retention disabled; skipping external media import: $uri")
+                onFallback()
                 return@launch
             }
 
@@ -1441,6 +1614,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             (listOf(updatedMedia) + current.filterNot { it.id == media.id })
                 .sortedByDescending { it.dateAdded }
         }
+    }
+
+    private fun unlinkTransientSystemPhoto(transientPhotoId: String) {
+        _systemPhotos.update { current ->
+            current.map { systemPhoto ->
+                if (systemPhoto.relatedPhoto?.id == transientPhotoId) {
+                    systemPhoto.copy(relatedPhoto = null)
+                } else {
+                    systemPhoto
+                }
+            }
+        }
+    }
+
+    fun canOverwriteOriginal(photo: MediaData): Boolean {
+        if (photo.isRawLikeMedia() || photo.uri.scheme != "content") return false
+        if (photo.isVideo && !isVideoTransformerExportSupported()) return false
+        return true
+    }
+
+    fun createOverwriteWriteRequest(photo: MediaData): android.app.PendingIntent? {
+        val context = getApplication<Application>()
+        if (GalleryManager.canWriteUriDirectly(context, photo.uri)) return null
+        return GalleryManager.createWriteRequest(context, photo.uri)
     }
 
     private fun linkSystemPhotoToPhoton(systemPhotoId: String, photonPhoto: MediaData) {
@@ -1784,6 +1981,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val index = currentPhotos.value.indexOfFirst { it.id == id }
         if (index != -1) {
             setCurrentPhoto(index)
+        } else if (selectedTab == GalleryTab.SYSTEM) {
+            val systemIndex = _systemPhotos.value.indexOfFirst { it.id == id }
+            if (systemIndex != -1) {
+                _activeSystemFilter.value = SystemGalleryFilter.All
+                systemGalleryViewMode = SystemGalleryViewMode.PHOTOS
+                setCurrentPhoto(systemIndex)
+            }
         } else {
             // 如果 combine 后的列表还没更新，尝试从原始列表中查找
             val photoIndex = _photos.value.indexOfFirst { it.id == id }
@@ -2458,14 +2662,17 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 preparingEditPhotoId = requestedPhoto.id
                 val requestedTab = selectedTab
                 val sourceId = requestedPhoto.relatedPhoto?.id ?: requestedPhoto.id
-                if (GalleryManager.isDeferredRawDngPending(sourceId)) {
+                val deferredRawDngPending = GalleryManager.isDeferredRawDngPending(sourceId)
+                if (deferredRawDngPending || GalleryManager.isDeferredCaptureWorkPending(sourceId)) {
                     GalleryManager.awaitDeferredRawDng(sourceId)
-                    val dngAvailable = withContext(Dispatchers.IO) {
-                        GalleryManager.getDngFile(getApplication(), sourceId).isFile
-                    }
-                    if (!dngAvailable) {
-                        onFailure()
-                        return@launch
+                    if (deferredRawDngPending) {
+                        val dngAvailable = withContext(Dispatchers.IO) {
+                            GalleryManager.getDngFile(getApplication(), sourceId).isFile
+                        }
+                        if (!dngAvailable) {
+                            onFailure()
+                            return@launch
+                        }
                     }
                 }
                 if (selectedTab != requestedTab || getCurrentPhoto()?.id != requestedPhoto.id) return@launch
@@ -2490,6 +2697,48 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun preparePhotoForEdit(photo: MediaData): Boolean {
         val context = getApplication<Application>()
         if (selectedTab == GalleryTab.SYSTEM && photo.isRawLikeMedia()) {
+            if (!_retainInternalPhotos.value) {
+                val importedPhotoId = GalleryManager.importPhoto(context, photo.uri, null)
+                if (importedPhotoId == null) {
+                    PLog.w(TAG, "Unable to import transient system RAW for editing: ${photo.uri}")
+                    return false
+                }
+                transientEditImportedPhotoId = importedPhotoId
+                if (GalleryManager.getOriginalImageFile(context, importedPhotoId) == null &&
+                    GalleryManager.getDngFile(context, importedPhotoId).isFile
+                ) {
+                    if (!GalleryManager.ensureOriginalImageForEdit(context, importedPhotoId)) {
+                        PLog.w(TAG, "Unable to decode transient RAW DNG for editing: $importedPhotoId")
+                        transientEditImportedPhotoId = null
+                        withContext(Dispatchers.IO) {
+                            GalleryManager.deletePhotoOnly(context, importedPhotoId)
+                        }
+                        return false
+                    }
+                }
+                val metadata = GalleryManager.loadMetadata(context, importedPhotoId)
+                val photoFile = GalleryManager.getOriginalImageFile(context, importedPhotoId)
+                    ?: GalleryManager.getPhotoFile(context, importedPhotoId)
+                val thumbnailFile = GalleryManager.getThumbnailFile(context, importedPhotoId)
+                val transientPhoto = MediaData(
+                    id = importedPhotoId,
+                    uri = Uri.fromFile(photoFile),
+                    thumbnailUri = Uri.fromFile(thumbnailFile),
+                    displayName = photo.displayName,
+                    dateAdded = photo.dateAdded,
+                    size = photo.size,
+                    width = metadata?.width?.takeIf { it > 0 } ?: photo.width,
+                    height = metadata?.height?.takeIf { it > 0 } ?: photo.height,
+                    mediaType = photo.mediaType,
+                    mimeType = photo.mimeType,
+                    sourceUri = photo.uri,
+                    metadata = metadata,
+                )
+                linkSystemPhotoToPhoton(photo.id, transientPhoto)
+                metadata?.let { applyMetadataToEditState(it) }
+                return true
+            }
+
             loadPhotos(reset = true)
             val importedPhotoId = photo.relatedPhoto?.id
                 ?: findPhotonPhotoBySourceUri(photo.uri)?.id
@@ -2548,6 +2797,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun exitEditMode() {
         pendingEditInitialZoom = null
         val editingPhotoId = getCurrentPhoto()?.let { it.relatedPhoto ?: it }?.id
+        val transientIdToDelete = transientEditImportedPhotoId
+        transientEditImportedPhotoId = null
+        if (transientIdToDelete != null) {
+            unlinkTransientSystemPhoto(transientIdToDelete)
+        }
         val canceledBokehJob = bokehJob
         bokehJob = null
         pendingBokehModelChange = null
@@ -2555,7 +2809,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _isBokehProcessing.value = false
         viewModelScope.launch {
             canceledBokehJob?.join()
-            if (editingPhotoId != null && !isEditing) {
+            if (transientIdToDelete != null) {
+                withContext(Dispatchers.IO) {
+                    GalleryManager.deletePhotoOnly(getApplication(), transientIdToDelete)
+                }
+            } else if (editingPhotoId != null && !isEditing) {
                 withContext(Dispatchers.IO) {
                     GalleryManager.deleteEditBokehFile(getApplication(), editingPhotoId)
                 }
@@ -2835,14 +3093,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * 复制当前编辑页中实际生效的后期设置。RAW 开发参数刻意不进入剪贴板，
-     * 避免粘贴后改变目标照片的 RAW 开发结果并触发重新刷新。
+     * 复制当前编辑页中实际生效的后期设置。RAW 开发参数与裁剪/旋转等几何变换刻意不进入
+     * 剪贴板，避免粘贴后改变目标照片的 RAW 开发结果或覆盖目标照片自身的构图与方向。
      *
      * 色彩配方保存为当前有效值，而不是继续引用 LUT 的默认值，确保复制后即使 LUT
      * 的全局配方发生变化，粘贴结果仍与复制时看到的画面一致。
      */
     fun copyCurrentEditSettings(customProperties: Map<String, String>) {
-        val normalizedCrop = editCropRect.value?.let(::RectF)
         val sourceIsRaw = getCurrentPhoto()?.let(::isRawMedia) == true
         val look = editLook.value
         val lutId = PhotoColorMatch.transferable(look.lutId)
@@ -2863,12 +3120,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 computationalDepthModel = editDepthModel.value.persistedName,
                 focusPointX = editFocusPointX.value,
                 focusPointY = editFocusPointY.value,
-                postRotationDegrees = editRotationDegrees.value,
-                postStraightenDegrees = editStraightenDegrees.value,
-                postMirrorHorizontal = editMirrorHorizontal.value,
                 applyEffectsToVideo = editApplyEffectsToVideo.value
-            ),
-            normalizedCropRect = normalizedCrop
+            )
         )
         _hasCopiedEditSettings.value = true
     }
@@ -3198,6 +3451,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         photo: MediaData,
         onComplete: (Boolean) -> Unit = {}
     ) {
+        if (!_retainInternalPhotos.value) {
+            onComplete(false)
+            return
+        }
         viewModelScope.launch {
             try {
                 val context = getApplication<Application>()
@@ -3219,24 +3476,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val look = restoreEditLook(metadata)
                 val lutId = PhotoColorMatch.transferable(look.lutId)
                 val hasRecipe = metadata.colorRecipeParams != null || look.lutId != null
-                val baseWidth = metadata.width.takeIf { it > 0 } ?: sourcePhoto.width
-                val baseHeight = metadata.height.takeIf { it > 0 } ?: sourcePhoto.height
-                val (cropWidth, cropHeight) = PostEditGeometry.editedDimensions(
-                    baseWidth,
-                    baseHeight,
-                    metadata.postRotationDegrees,
-                    metadata.postStraightenDegrees
-                )
-                val normalizedCrop = metadata.postCropRegion
-                    ?.takeIf { cropWidth > 0 && cropHeight > 0 }
-                    ?.let { crop ->
-                        RectF(
-                            crop.left.toFloat() / cropWidth,
-                            crop.top.toFloat() / cropHeight,
-                            crop.right.toFloat() / cropWidth,
-                            crop.bottom.toFloat() / cropHeight
-                        )
-                    }
 
                 copiedEditSettings = CopiedEditSettings(
                     metadata = MediaMetadata(
@@ -3254,12 +3493,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         computationalDepthModel = metadata.computationalDepthModel,
                         focusPointX = metadata.focusPointX,
                         focusPointY = metadata.focusPointY,
-                        postRotationDegrees = metadata.postRotationDegrees,
-                        postStraightenDegrees = metadata.postStraightenDegrees,
-                        postMirrorHorizontal = metadata.postMirrorHorizontal,
                         applyEffectsToVideo = metadata.applyEffectsToVideo
-                    ),
-                    normalizedCropRect = normalizedCrop
+                    )
                 )
                 _hasCopiedEditSettings.value = true
                 onComplete(true)
@@ -3301,15 +3536,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             editFocusPointX.value = settings.focusPointX
             editFocusPointY.value = settings.focusPointY
         }
-        editRotationDegrees.value =
-            PostEditGeometry.normalizeRotation(settings.postRotationDegrees)
-        editStraightenDegrees.value =
-            PostEditGeometry.normalizeStraightenDegrees(settings.postStraightenDegrees)
-        editMirrorHorizontal.value = settings.postMirrorHorizontal
-        editCropRect.value = copied.normalizedCropRect?.let(::RectF)
-        editCropAspectOption.value = copied.normalizedCropRect?.let {
-            CropAspectOption.Custom(it.width(), it.height())
-        } ?: CropAspectOption.Free
         editApplyEffectsToVideo.value = settings.applyEffectsToVideo
         val targetMetadata = currentMediaMetadata ?: MediaMetadata()
         val properties = RawMgcTuningSnr.preserveCaptureProperties(
@@ -5079,9 +5305,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * 保存编辑（只更新元数据，不修改原图）
+     * 保存编辑：
+     * - [EditSaveTarget.INTERNAL]：在应用内部保存非破坏性元数据（保留内部照片模式）
+     * - [EditSaveTarget.OVERWRITE_ORIGINAL]：直接渲染并覆盖系统相册原文件，不在应用内保留照片
+     * - [EditSaveTarget.SAVE_AS_NEW]：直接渲染并另存为系统相册新文件，不在应用内保留照片
      */
-    fun saveEditMetadata(photo: MediaData, onComplete: (Boolean) -> Unit = {}) {
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun saveEditMetadata(
+        photo: MediaData,
+        saveTarget: EditSaveTarget = if (_retainInternalPhotos.value) {
+            EditSaveTarget.INTERNAL
+        } else {
+            EditSaveTarget.SAVE_AS_NEW
+        },
+        onComplete: (Boolean) -> Unit = {},
+    ) {
         if (isSavingEditMetadata) return
         val look = editLook.value
         val syncLutId = look.lutId?.takeIf {
@@ -5102,12 +5340,83 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         isSavingEditMetadata = true
         viewModelScope.launch {
+            val context = getApplication<Application>()
+            var transientTargetIdToCleanup: String? = null
             try {
                 bokehJob?.join()
-                val context = getApplication<Application>()
+                if (saveTarget != EditSaveTarget.INTERNAL && photo.isVideo) {
+                    if (!isVideoTransformerExportSupported()) {
+                        onComplete(false)
+                        return@launch
+                    }
+                    val exportOption = getVideoExportOptions(photo).firstOrNull {
+                        it.resolution == com.hinnka.mycamera.lut.VideoExportResolution.ORIGINAL && it.isSelectable
+                    }
+                    if (exportOption == null) {
+                        onComplete(false)
+                        return@launch
+                    }
+                    if (syncLutId != null) {
+                        contentRepository.lutManager.saveColorRecipeParams(syncLutId, savedLook.recipe)
+                    }
+                    val lutId = savedLook.lutId
+                    val lutConfig = lutId?.let { contentRepository.lutManager.loadLut(it) }
+                    val inputUri = photo.sourceUri ?: photo.uri
+                    val baseName = photo.displayName
+                        .substringBeforeLast(".")
+                        .ifBlank { "PhotonCamera_video" }
+                    val lutSuffix = lutId?.let {
+                        contentRepository.lutManager.getLutInfo(it)?.getName() ?: ""
+                    }?.let { if (it.isNotEmpty()) ".$it" else "" } ?: ""
+                    val outputName = "${baseName}${lutSuffix}_edit"
+                    val resultUri = exportVideoWithEffects(
+                        context = context,
+                        inputUri = inputUri,
+                        lutConfig = lutConfig,
+                        recipeParams = savedLook.recipe,
+                        exportOption = exportOption,
+                        outputDisplayName = outputName,
+                        sourceLogProfileOverride = editVideoProfileOverride,
+                        overwriteTargetUri = photo.uri.takeIf { saveTarget == EditSaveTarget.OVERWRITE_ORIGINAL },
+                    )
+                    if (resultUri != null) {
+                        GalleryManager.notifySystemGalleryExported(resultUri)
+                        if (saveTarget == EditSaveTarget.OVERWRITE_ORIGINAL) {
+                            invalidatePreviewCache(photo.id)
+                            photoRefreshKeys[photo.id] = System.currentTimeMillis()
+                            preparedPhotoThumbnailRefreshKeys[photo.id] = System.currentTimeMillis()
+                            coil.Coil.imageLoader(context).memoryCache?.clear()
+                        }
+                        exitEditMode()
+                        loadSystemPhotos(reset = true)
+                        if (saveTarget == EditSaveTarget.SAVE_AS_NEW) {
+                            resultUri.lastPathSegment?.let(::setCurrentSystemPhotoById)
+                        }
+                        onComplete(true)
+                    } else {
+                        onComplete(false)
+                    }
+                    return@launch
+                }
+
                 val wasSystemPhoto = selectedTab == GalleryTab.SYSTEM
 
-                val targetPhotoId = if (wasSystemPhoto) {
+                val targetPhotoId = if (saveTarget != EditSaveTarget.INTERNAL) {
+                    val existingTransient = transientEditImportedPhotoId ?: photo.relatedPhoto?.id
+                    val resolvedId = existingTransient ?: GalleryManager.importPhoto(
+                        context,
+                        photo.uri,
+                        savedLook.lutId
+                    )
+                    if (resolvedId != null) {
+                        transientTargetIdToCleanup = resolvedId
+                        if (existingTransient == null) {
+                            photo.metadata = GalleryManager.loadMetadata(context, resolvedId)
+                            currentMediaMetadata = photo.metadata
+                        }
+                    }
+                    resolvedId
+                } else if (wasSystemPhoto) {
                     photo.relatedPhoto?.id ?: run {
                         val importedId = GalleryManager.importPhoto(
                             context,
@@ -5245,6 +5554,59 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                             refreshBokehRendition(context, targetPhotoId, success, photo.uri)
                         }
                     }
+
+                    if (saveTarget != EditSaveTarget.INTERNAL) {
+                        val isTargetRaw = GalleryManager.getDngFile(context, targetPhotoId).isFile
+                        if (!isTargetRaw &&
+                            ((success.noiseReduction ?: 0f) > 0f || (success.chromaNoiseReduction ?: 0f) > 0f)
+                        ) {
+                            withContext(Dispatchers.IO) {
+                                buildPhotonDenoiseBase(context, targetPhotoId, success)
+                            }
+                        }
+                        val quality = userPreferencesRepository.latest().photoQuality
+                        val exported = GalleryManager.exportPhoto(
+                            context = context,
+                            id = targetPhotoId,
+                            photoProcessor = contentRepository.photoProcessor,
+                            metadata = success,
+                            sharpeningValue = success.sharpening,
+                            noiseReductionValue = success.noiseReduction ?: 0f,
+                            chromaNoiseReductionValue = success.chromaNoiseReduction ?: 0f,
+                            photoQuality = quality,
+                            overwriteTargetUri = photo.uri.takeIf { saveTarget == EditSaveTarget.OVERWRITE_ORIGINAL },
+                        )
+                        val exportedSystemId = if (saveTarget == EditSaveTarget.SAVE_AS_NEW) {
+                            GalleryManager.consumeExportedSystemPhotoId(targetPhotoId)
+                        } else {
+                            null
+                        }
+                        if (exported) {
+                            if (saveTarget == EditSaveTarget.OVERWRITE_ORIGINAL) {
+                                invalidatePreviewCache(photo.id)
+                                photoRefreshKeys[photo.id] = System.currentTimeMillis()
+                                preparedPhotoThumbnailRefreshKeys[photo.id] = System.currentTimeMillis()
+                                coil.Coil.imageLoader(context).memoryCache?.clear()
+                            }
+                            transientEditImportedPhotoId = null
+                            unlinkTransientSystemPhoto(targetPhotoId)
+                            withContext(Dispatchers.IO) {
+                                GalleryManager.deletePhotoOnly(context, targetPhotoId)
+                                if (photo.id != targetPhotoId) {
+                                    GalleryManager.deleteEditBokehFile(context, photo.id)
+                                }
+                            }
+                            transientTargetIdToCleanup = null
+                            exitEditMode()
+                            loadSystemPhotos(reset = true)
+                            if (saveTarget == EditSaveTarget.SAVE_AS_NEW && exportedSystemId != null) {
+                                setCurrentSystemPhotoById(exportedSystemId)
+                            }
+                        }
+                        onComplete(exported)
+                        return@launch
+                    }
+
                     currentMediaMetadata = success
                     photo.metadata = success
                     photo.relatedPhoto?.metadata = success
@@ -5298,6 +5660,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 PLog.e(TAG, "Failed to save metadata", e)
                 onComplete(false)
             } finally {
+                val leftoverTransient = transientTargetIdToCleanup
+                if (leftoverTransient != null && leftoverTransient != transientEditImportedPhotoId) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        GalleryManager.deletePhotoOnly(context, leftoverTransient)
+                    }
+                }
                 isSavingEditMetadata = false
             }
         }
@@ -5524,22 +5892,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     ): MediaMetadata {
         val settings = copied.metadata
         val canPasteBokeh = canPasteBokehSettings(settings)
-        val (cropWidth, cropHeight) = PostEditGeometry.editedDimensions(
-            current.width,
-            current.height,
-            settings.postRotationDegrees,
-            settings.postStraightenDegrees
-        )
-        val cropRegion = copied.normalizedCropRect
-            ?.takeIf { cropWidth > 0 && cropHeight > 0 }
-            ?.let { rect ->
-                android.graphics.Rect(
-                    (rect.left * cropWidth).roundToInt(),
-                    (rect.top * cropHeight).roundToInt(),
-                    (rect.right * cropWidth).roundToInt(),
-                    (rect.bottom * cropHeight).roundToInt()
-                )
-            }
 
         return current.copy(
             lutId = settings.lutId,
@@ -5575,12 +5927,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             } else current.computationalDepthModel,
             focusPointX = if (canPasteBokeh) settings.focusPointX else current.focusPointX,
             focusPointY = if (canPasteBokeh) settings.focusPointY else current.focusPointY,
-            postCropRegion = cropRegion,
-            postRotationDegrees =
-                PostEditGeometry.normalizeRotation(settings.postRotationDegrees),
-            postStraightenDegrees =
-                PostEditGeometry.normalizeStraightenDegrees(settings.postStraightenDegrees),
-            postMirrorHorizontal = settings.postMirrorHorizontal,
             applyEffectsToVideo = settings.applyEffectsToVideo
         ).keepLegacyBokehCache(current)
     }
@@ -5592,6 +5938,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         photo: MediaData,
         onComplete: (Boolean) -> Unit = {}
     ) {
+        if (!_retainInternalPhotos.value) {
+            onComplete(false)
+            return
+        }
         val copied = copiedEditSettings ?: run {
             onComplete(false)
             return
@@ -5696,6 +6046,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun pasteCopiedSettingsToSelectedPhotos(
         onComplete: (successCount: Int, total: Int) -> Unit = { _, _ -> }
     ) {
+        if (!_retainInternalPhotos.value) {
+            onComplete(0, 0)
+            return
+        }
         if (_isExporting.value || _isPastingSettings.value) return
         val copied = copiedEditSettings ?: run {
             onComplete(0, 0)
@@ -6032,7 +6386,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun getCustomImportManager() = contentRepository.getCustomImportManager()
 
     fun canToggleManualHdrEnhance(photo: MediaData): Boolean {
-        if (photo.isVideo) return false
+        if (!_retainInternalPhotos.value || photo.isVideo) return false
         val metadata = photo.metadata ?: photo.relatedPhoto?.metadata ?: return false
         return metadata.hasEmbeddedGainmap ||
             GalleryManager.getDngFile(getApplication(), photo.id).exists() ||

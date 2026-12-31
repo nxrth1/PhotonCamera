@@ -370,7 +370,9 @@ fun SettingsScreen(
     val topSheetAspectRatios by preferenceValue { it.topSheetAspectRatios }
     val customAspectRatios by preferenceValue { it.customAspectRatios }
     val availablePhotoAspectRatios by viewModel.availablePhotoAspectRatios.collectAsState()
+    var retainInternalPhotos by rememberPreference(UserPreferences::retainInternalPhotos)
     var autoSaveAfterCapture by rememberPreference(UserPreferences::autoSaveAfterCapture)
+    var retainInternalRaw by rememberPreference(UserPreferences::retainInternalRaw)
     var nrLevel by rememberPreference(UserPreferences::nrLevel)
     var edgeLevel by rememberPreference(UserPreferences::edgeLevel)
     val retainCaptureSettings by preferenceValue { it.retainCaptureSettings }
@@ -1649,11 +1651,39 @@ fun SettingsScreen(
                         )
 
                         SwitchSettingItem(
+                            title = stringResource(R.string.settings_retain_internal_photos),
+                            description = stringResource(R.string.settings_retain_internal_photos_description),
+                            checked = retainInternalPhotos,
+                            onCheckedChange = { retainInternalPhotos = it },
+                            infoText = stringResource(R.string.settings_info_retain_internal_photos)
+                        )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+
+                        SwitchSettingItem(
                             title = stringResource(R.string.settings_auto_save),
                             description = stringResource(R.string.settings_auto_save_description),
-                            checked = autoSaveAfterCapture,
+                            checked = if (retainInternalPhotos) autoSaveAfterCapture else true,
                             onCheckedChange = { autoSaveAfterCapture = it },
+                            enabled = retainInternalPhotos,
                             infoText = stringResource(R.string.settings_info_auto_save)
+                        )
+
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.1f),
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+
+                        SwitchSettingItem(
+                            title = stringResource(R.string.settings_retain_internal_raw),
+                            description = stringResource(R.string.settings_retain_internal_raw_description),
+                            checked = retainInternalPhotos && retainInternalRaw,
+                            onCheckedChange = { retainInternalRaw = it },
+                            enabled = retainInternalPhotos,
+                            infoText = stringResource(R.string.settings_info_retain_internal_raw)
                         )
 
                         HorizontalDivider(
